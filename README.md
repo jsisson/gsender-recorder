@@ -1,11 +1,17 @@
-# gSender Job Recorder
+# gSender Session Recorder
 
-Records a USB webcam on a Raspberry Pi while gSender (1.6.x) runs a CNC job, and gives you a live preview you can watch at any time, during a job or not, from any browser on your network.
+Records each CNC job that gSender (1.6.x) runs on a Raspberry Pi: the webcam, any number of extra audio sources (contact mics, audio interfaces, USB mics), and gSender's own controller events, all stamped with the Pi's clock so they can be lined up afterwards. It also gives you a live camera preview you can watch at any time from any browser on your network.
 
-You get one video file per job, named after the G-code file:
+You get one folder per job, named after the G-code file:
 
 ```
-~/cnc-videos/2026-10-20_18-56-39_tray-pocket.mkv
+~/cnc-videos/2026-12-18_14-02-11_tray-pocket/
+  video.mkv             webcam video (plus the webcam mic, as AAC)
+  audio-piezo.flac      one lossless file per extra audio source
+  audio-room.flac
+  events.jsonl          every gSender event during the job, one per line
+  gcode/tray-pocket.nc  the G-code that was loaded
+  manifest.json         what was recorded, and when each stream started
 ```
 
 ## How it works
@@ -15,7 +21,9 @@ Two services run on the Pi:
 ```
 C920 webcam ──► cnc-camera (ustreamer)  ──► live preview in any browser
                     │
-                    └──► gsender-recorder ──► one .mkv per job (+ mic audio)
+                    └──► gsender-recorder ──► one folder per job
+audio sources ──────────────────┘   (video, FLAC audio, events, G-code)
+gSender events ─────────────────┘
 ```
 
 **`cnc-camera`** owns the webcam and serves its picture as an MJPEG stream. It passes the camera's own frames straight through without re-encoding, so 1080p costs almost no CPU. Because it's the only program that opens the camera, the preview and the recording no longer block each other.
@@ -28,7 +36,12 @@ C920 webcam ──► cnc-camera (ustreamer)  ──► live preview in any brow
 | `paused` | Keep recording |
 | `idle` | Stop recording a few seconds later |
 
-It saves the stream with `ffmpeg`. The video is copied untouched and the mic audio is encoded as AAC.
+While recording, it saves:
+
+- **Video** with `ffmpeg`. The camera's frames are copied untouched; the webcam mic, if set, is encoded as AAC.
+- **Extra audio sources** with one `ffmpeg` each, losslessly to FLAC (see [Extra audio sources](#extra-audio-sources)).
+- **Every gSender event** to `events.jsonl` (see [Controller events](#controller-events)).
+- **The G-code** gSender loaded, and a **manifest** with the measured start time of every stream.
 
 Nothing in gSender needs to change. No plugin, macro, or setting is required.
 
@@ -144,6 +157,75 @@ arecord -l
 
 Expect the spindle and dust collector to dominate. It's good for hearing chatter or a dull bit, not for narration.
 
+## Extra audio sources
+
+For analysis you'll want better sound than the webcam mic: contact (piezo) mics on the machine through an audio interface, or extra USB mics. The recorder can record any number of ALSA capture devices at once, each to its own lossless FLAC file in the job's folder. FLAC keeps every detail the device captures; AAC, used for the webcam mic, throws away high-frequency detail that matters for things like chatter.
+
+List the devices the Pi can see:
+
+```bash
+python3 /opt/gsender-recorder/gsender_recorder.py --list-audio
+```
+
+```
+  plughw:CARD=CODEC,DEV=0    USB Audio CODEC
+  plughw:CARD=C920,DEV=0     HD Pro Webcam C920
+```
+
+Each source is written as `NAME=DEVICE`, optionally followed by `|ch=N` (channels, default 2) and `|rate=R` (sample rate, default 48000). The name becomes the file name: `audio-NAME.flac`.
+
+**In the settings file** (for the service), separate sources with `;`:
+
+```bash
+AUDIO_SOURCES=piezo=plughw:CARD=CODEC,DEV=0|ch=2; room=plughw:CARD=Mic,DEV=0|ch=1
+```
+
+**On the command line**, one `--audio` per source. These are added to `AUDIO_SOURCES`; add `--no-env-audio` to use only the command line:
+
+```bash
+python3 /opt/gsender-recorder/gsender_recorder.py \
+  --audio "piezo=plughw:CARD=CODEC,DEV=0|ch=2" \
+  --audio "room=plughw:CARD=Mic,DEV=0|ch=1"
+```
+
+Quote each `--audio` value: the shell treats `|` as a pipe otherwise. Stop the service first (`sudo systemctl stop gsender-recorder`) when running it by hand, so two recorders don't fight over the devices.
+
+Things to know:
+
+- A Behringer UMC22 shows up as `CODEC` with 2 channels: input 1 (MIC/LINE) is the left channel, input 2 (INST) the right. A 4-input interface becomes `|ch=4`.
+- A device can be opened by only one recording at a time. Don't list the webcam mic in both `AUDIO_DEVICE` and `AUDIO_SOURCES`.
+- If one source fails to open (unplugged, busy), the others still record. The problem is written to the log and to that stream's `error` in `manifest.json`.
+
+## Controller events
+
+While a job runs, the recorder writes every socket.io event gSender sends to `events.jsonl`, one JSON object per line, each with a wall-clock time `t` (Unix seconds):
+
+```json
+{"t":1797615435.426485,"event":"controller:state","args":["Grbl",{"status":{"activeState":"Run","mpos":{"x":88.98,"y":91.4,"z":-6},"feedrate":1500}}]}
+{"t":1797615435.427006,"event":"sender:status","args":{"sent":1452,"received":1449,"total":5210}}
+```
+
+That includes the controller's status reports (position, feed, spindle, state), gSender's count of lines sent and acknowledged, serial traffic and workflow changes. Together with the G-code file, this is what lets a review tool work out which line was actually cutting at any moment, and line it up with the video and audio. Events are logged as gSender sends them, without assuming their names, so nothing is lost if a gSender update renames one.
+
+To see which events your gSender sends, and how often, turn on debug logging and watch the log while you jog or run a short job:
+
+```bash
+python3 /opt/gsender-recorder/gsender_recorder.py --debug-events
+```
+
+or set `DEBUG_EVENTS=1` in the settings file and restart the service. When it stops, it prints a count of every event seen. Set `LOG_EVENTS=0` to skip `events.jsonl`.
+
+## Lining streams up
+
+Each stream starts a fraction of a second apart. `manifest.json` records when each one actually started, read from ffmpeg (which timestamps ALSA audio and the video stream from the wall clock), so tools can line them up exactly:
+
+```json
+{"id": "audio-piezo", "file": "audio-piezo.flac", "start_wall": 1797615435.527167,
+ "start_source": "ffmpeg_input", "offset_ms": 200.6, "channels": 2, "sample_rate": 48000}
+```
+
+`offset_ms` is the stream's start relative to the session's `start_wall`. Event times in `events.jsonl` use the same clock. Keep the Pi's clock synced (Raspberry Pi OS does this by default when it's online). A quick tap on the spoilboard at the start of a job shows up in the video and every audio file, which is a handy cross-check.
+
 ## Settings
 
 All settings are in one file, shared by both services:
@@ -165,17 +247,20 @@ sudo systemctl restart cnc-camera gsender-recorder
 | `VIDEO_FPS` | `30` | Frame rate |
 | `STREAM_PORT` | `8080` | Port for the live preview |
 | `STREAM_URL` | `http://127.0.0.1:8080/stream` | Where the recorder reads video from. Change the port if you change `STREAM_PORT`. Remove the line to have the recorder open the camera directly; the preview then can't run during jobs |
-| `OUTPUT_DIR` | `~/cnc-videos` | Where recordings are saved |
+| `OUTPUT_DIR` | `~/cnc-videos` | Where job folders are saved |
 | `CAMERA_CONTROLS` | `exposure_dynamic_framerate=0,focus_automatic_continuous=0,focus_absolute=0` | Webcam controls, comma-separated, applied in order. List yours with `v4l2-ctl -d /dev/video0 --list-ctrls` |
-| `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Mic to record; empty for video only |
-| `AUDIO_BITRATE` | `128k` | AAC audio bitrate |
-| `KEEP_DAYS` | `14` | Delete recordings older than this; `0` keeps everything |
+| `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Mic recorded into `video.mkv`; empty for none |
+| `AUDIO_BITRATE` | `128k` | AAC bitrate for `AUDIO_DEVICE` |
+| `AUDIO_SOURCES` | empty | Extra audio sources, recorded to FLAC; see [Extra audio sources](#extra-audio-sources) |
+| `LOG_EVENTS` | `1` | Write gSender's events to `events.jsonl`; `0` to skip |
+| `DEBUG_EVENTS` | `0` | `1` prints every gSender event to the log, all the time |
+| `KEEP_DAYS` | `14` | Delete job folders older than this; `0` keeps everything |
 | `STOP_GRACE_SEC` | `5` | How long gSender must stay idle before stopping |
 | `POST_ROLL_SEC` | `3` | Extra seconds recorded after the job ends |
 | `MAX_MINUTES` | `600` | Safety cap per recording; `0` means no cap |
 | `GSENDER_URL` | auto-detect | Set only if gSender's Remote Mode is on with a fixed port, e.g. `http://127.0.0.1:8000` |
 
-**Disk space:** 1080p MJPEG is roughly 15–25 GB per hour of cutting. Lower `KEEP_DAYS`, or point `OUTPUT_DIR` at a USB SSD, if the SD card fills up.
+**Disk space:** 1080p MJPEG is roughly 15–25 GB per hour of cutting. Each 2-channel FLAC source adds roughly 0.5–1 GB per hour; events add a few MB. Lower `KEEP_DAYS`, or point `OUTPUT_DIR` at a USB SSD, if the SD card fills up.
 
 ## Using it
 
@@ -194,13 +279,12 @@ Connected to gSender
 Attaching to machine on /dev/ttyACM0
 File loaded: tray-pocket.nc
 Workflow: idle -> running
-Recording -> /home/pi/cnc-videos/2026-10-20_18-56-39_tray-pocket.mkv
+Recording session -> /home/pi/cnc-videos/2026-10-20_18-56-39_tray-pocket (video, audio-piezo)
 Workflow: running -> idle
-Stopping recording (2412s)
-Saved /home/pi/cnc-videos/2026-10-20_18-56-39_tray-pocket.mkv
+Saved session 2026-10-20_18-56-39_tray-pocket (2412s, 48211 events)
 ```
 
-Files are `.mkv`, so a recording stays playable even if the Pi loses power mid-job. VLC plays them directly. To convert one to `.mp4` without re-encoding:
+Video files are `.mkv`, so a recording stays playable even if the Pi loses power mid-job. VLC plays them directly. To convert one to `.mp4` without re-encoding:
 
 ```bash
 ffmpeg -i input.mkv -c copy output.mp4
@@ -220,6 +304,10 @@ ffmpeg -i input.mkv -c copy output.mp4
 
 **No sound in the recording.** Check the log for an ALSA error. Make sure `AUDIO_DEVICE` matches `arecord -l`, and test with `arecord -D plughw:CARD=C920,DEV=0 -d 5 -f cd test.wav`.
 
+**An extra audio source is missing or empty.** Check the log and that stream's `error` in `manifest.json`. "Device or resource busy" means another program has it open, often because the same device is also in `AUDIO_DEVICE`. Test the device on its own with `arecord -D plughw:CARD=CODEC,DEV=0 -c 2 -r 48000 -f S16_LE -d 5 test.wav`. If it refuses the channel count or rate, change `|ch=` or `|rate=` to match.
+
+**`events.jsonl` is missing or has no status lines.** Run with `--debug-events` and check that events appear while gSender is connected to the machine. If you see none, the recorder isn't attached to the machine (see above).
+
 **"Permission denied" on `/dev/video0` or the mic.** In a service log, restart the services so they pick up the `video` and `audio` groups: `sudo systemctl restart cnc-camera gsender-recorder`. For a command you typed yourself, log out and back in once so your terminal session gets the groups too.
 
 ## Uninstall
@@ -234,12 +322,13 @@ sudo systemctl daemon-reload
 rm -rf ~/gsender-recorder
 ```
 
-Your recordings in `~/cnc-videos` are left in place.
+Your job folders in `~/cnc-videos` are left in place.
 
 ## Notes
 
 - Built and tested against gSender 1.6.3's socket events. gSender 1.7+ adds a plugin system and may change these events, so re-check after upgrading.
 - The recorder only listens. It never sends commands to the machine.
+- Older versions saved one `.mkv` per job directly in `OUTPUT_DIR`. Those files are still cleaned up after `KEEP_DAYS`; new jobs get a folder each.
 - This is an independent project, not affiliated with or endorsed by Sienci Labs. It contains no gSender code; it only listens to gSender's local socket events.
 
 ## License

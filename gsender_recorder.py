@@ -1,47 +1,86 @@
 #!/usr/bin/env python3
 """
-gSender job recorder
---------------------
-Watches gSender (1.6.x) over its local socket.io connection and records the
-USB webcam with ffmpeg while a job is running. One video file per job.
+gSender session recorder
+------------------------
+Watches gSender (1.6.x) over its local socket.io connection and, while a job
+runs, records everything needed to review it later, in one folder per job:
+
+  video.mkv            the webcam (plus its mic, if AUDIO_DEVICE is set)
+  audio-<name>.flac    one lossless file per extra audio source (piezos, mics)
+  events.jsonl         every gSender event during the job: controller status,
+                       lines sent and acknowledged, workflow changes
+  gcode/<file>         the G-code that was loaded
+  manifest.json        what was recorded, and when each stream started
 
   running -> start recording
   paused  -> keep recording (so you see what happened around a pause)
   idle    -> stop recording (after a short grace period)
 
-Configure with environment variables (see the systemd unit), all optional:
+Every stream's start time and every event carry wall-clock timestamps from
+the Pi's clock, so they can be lined up afterwards.
+
+Settings come from environment variables (see /etc/gsender-recorder.env),
+all optional:
 
   STREAM_URL        record from a ustreamer MJPEG stream instead of opening the
                     camera directly, e.g. http://127.0.0.1:8080/stream
-                    (lets a live preview run at the same time)
   GSENDER_URL       e.g. http://127.0.0.1:8000  (default: auto-detect gSender's port)
   VIDEO_DEVICE      default /dev/video0
   VIDEO_SIZE        default 1280x720
   VIDEO_FPS         default 30
   VIDEO_FORMAT      default mjpeg  (camera input format; MJPEG is copied, no re-encode)
   OUTPUT_DIR        default ~/cnc-videos
-  KEEP_DAYS         delete recordings older than this; 0 = keep forever (default 14)
+  KEEP_DAYS         delete sessions older than this; 0 = keep forever (default 14)
   STOP_GRACE_SEC    wait this long in idle before stopping (default 5)
   POST_ROLL_SEC     keep recording this long after the job ends (default 3)
   MAX_MINUTES       safety cap per recording; 0 = none (default 600)
   CAMERA_CONTROLS   v4l2 controls applied before each recording, comma-separated
                     and applied in order, e.g.
                     focus_automatic_continuous=0,focus_absolute=40
-  AUDIO_DEVICE      ALSA capture device, e.g. plughw:CARD=C920,DEV=0
-                    (empty = no audio, the default)
-  AUDIO_BITRATE     default 128k (AAC)
-  FFMPEG_INPUT      advanced: replace the whole ffmpeg input section (for testing)
+  AUDIO_DEVICE      ALSA device recorded into video.mkv as AAC (the webcam mic),
+                    e.g. plughw:CARD=C920,DEV=0  (empty = none)
+  AUDIO_BITRATE     default 128k (AAC, for AUDIO_DEVICE only)
+  AUDIO_SOURCES     extra audio sources, recorded losslessly to FLAC, one file
+                    each, separated by ";"  (see "Audio sources" below)
+  LOG_EVENTS        1 = write events.jsonl for each job (default 1)
+  DEBUG_EVENTS      1 = also print every gSender event to the log, all the
+                    time, to see what gSender sends (default 0)
+  FFMPEG_INPUT      advanced: replace the whole video input section (for testing)
+
+Audio sources
+-------------
+Each source is NAME=DEVICE, optionally followed by |ch=N and |rate=R:
+
+  AUDIO_SOURCES="piezo=plughw:CARD=CODEC,DEV=0|ch=2; room=plughw:CARD=Mic,DEV=0|ch=1"
+
+  NAME    becomes the file name: audio-piezo.flac
+  DEVICE  an ALSA capture device; run  gsender_recorder.py --list-audio
+  ch      channels to record (default 2)
+  rate    sample rate in Hz (default 48000)
+
+The same can be given on the command line, one --audio per source, which adds
+to AUDIO_SOURCES:
+
+  gsender_recorder.py --audio "piezo=plughw:CARD=CODEC,DEV=0|ch=2" \\
+                      --audio "room=plughw:CARD=Mic,DEV=0|ch=1"
+
+A device can only be opened by one recording at a time, so don't list the
+webcam mic both here and in AUDIO_DEVICE.
 """
 
+import argparse
+import json
 import logging
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import socketio  # pip/apt: python-socketio (client), v5.x talks to socket.io v4
@@ -68,6 +107,15 @@ FFMPEG_INPUT = env("FFMPEG_INPUT", None)
 CAMERA_CONTROLS = env("CAMERA_CONTROLS", "")
 AUDIO_DEVICE = env("AUDIO_DEVICE", "")
 AUDIO_BITRATE = env("AUDIO_BITRATE", "128k")
+AUDIO_SOURCES = env("AUDIO_SOURCES", "")
+LOG_EVENTS = env("LOG_EVENTS", "1") not in ("0", "false", "no")
+DEBUG_EVENTS = env("DEBUG_EVENTS", "0") not in ("0", "false", "no")
+
+SCHEMA_VERSION = 1
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="milliseconds")
 
 
 def apply_camera_controls():
@@ -80,78 +128,128 @@ def apply_camera_controls():
             log.warning("Could not set %s: %s", ctrl, (r.stderr or r.stdout).strip())
 
 
-# ---------------------------------------------------------------- recorder
-class Recorder:
-    def __init__(self):
+# ---------------------------------------------------------------- audio sources
+class AudioSource:
+    def __init__(self, name, device, channels=2, rate=48000):
+        self.name, self.device = name, device
+        self.channels, self.rate = int(channels), int(rate)
+
+    def __repr__(self):
+        return f"{self.name}={self.device} ({self.channels} ch, {self.rate} Hz)"
+
+
+def parse_audio_sources(specs):
+    """Parse 'name=device|ch=2|rate=48000' entries. Names must be unique;
+    an entry without NAME= gets audio1, audio2, ..."""
+    sources, used = [], set()
+    for i, spec in enumerate([s.strip() for s in specs if s and s.strip()], 1):
+        parts = [p.strip() for p in spec.split("|")]
+        head, opts = parts[0], parts[1:]
+        m = re.match(r"^([A-Za-z0-9_-]+)=(.+)$", head)
+        # A bare ALSA name such as plughw:CARD=X,DEV=0 also contains '=', so only
+        # treat the first word as a name when it has no ':' before the '='.
+        if m and ":" not in m.group(1):
+            name, device = m.group(1), m.group(2).strip()
+        else:
+            name, device = f"audio{i}", head
+        if name in used:
+            raise ValueError(f"audio source name '{name}' is used twice")
+        used.add(name)
+        kw = {}
+        for o in opts:
+            k, _, v = o.partition("=")
+            k = k.strip().lower()
+            if k in ("ch", "channels"):
+                kw["channels"] = int(v)
+            elif k in ("rate", "sample_rate"):
+                kw["rate"] = int(v)
+            elif k:
+                raise ValueError(f"unknown audio option '{k}' in '{spec}'")
+        sources.append(AudioSource(name, device, **kw))
+    return sources
+
+
+def list_audio_devices():
+    """Print capture devices from `arecord -l` as ready-to-use device names."""
+    try:
+        out = subprocess.run(["arecord", "-l"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        print("arecord not found: sudo apt-get install -y alsa-utils")
+        return
+    found = False
+    for line in out.splitlines():
+        m = re.match(r"card (\d+): (\S+) \[(.*?)\], device (\d+): .*?\[(.*?)\]", line)
+        if m:
+            found = True
+            _, card_id, card_name, dev, _ = m.groups()
+            print(f"  plughw:CARD={card_id},DEV={dev}    {card_name}")
+    if not found:
+        print("No audio capture devices found.")
+    else:
+        print("\nUse one with --audio \"NAME=DEVICE|ch=2\" or in AUDIO_SOURCES.")
+
+
+# ---------------------------------------------------------------- ffmpeg capture
+class Capture:
+    """One ffmpeg process. Reads ffmpeg's header to learn the exact wall-clock
+    time its input started (ffmpeg prints 'start: <seconds>' for inputs with
+    wall-clock timestamps, which ALSA and our video inputs have)."""
+
+    def __init__(self, label, cmd, path, kind, extra=None):
+        self.label, self.cmd, self.path, self.kind = label, cmd, path, kind
+        self.extra = extra or {}
         self.proc = None
-        self.path = None
-        self.started_at = None
-        self.lock = threading.Lock()
+        self.spawned_at = None
+        self.input_start = None
+        self.error = None
+
+    def start(self):
+        log.debug("ffmpeg (%s): %s", self.label, " ".join(self.cmd))
+        self.spawned_at = time.time()
+        try:
+            self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True,
+                                         errors="replace")
+        except OSError as e:
+            self.error = str(e)
+            log.error("Could not start %s: %s", self.label, e)
+            return
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stderr(self):
+        in_input = False
+        for line in self.proc.stderr:
+            line = line.rstrip()
+            if line.startswith("Input #0"):
+                in_input = True
+            elif line.startswith(("Input #", "Output #", "Stream mapping")):
+                in_input = False
+            m = re.search(r"\bstart: (\d+(?:\.\d+)?)", line) if in_input else None
+            if m and self.input_start is None:
+                v = float(m.group(1))
+                # Only trust it if it looks like a wall-clock time near now.
+                if abs(v - self.spawned_at) < 60:
+                    self.input_start = v
+                continue
+            low = line.lower()
+            if any(w in low for w in ("error", "invalid", "cannot", "no such",
+                                      "failed", "busy", "denied")):
+                if "non monotonically increasing dts" in low:
+                    continue
+                log.warning("%s: %s", self.label, line)
+                if self.error is None:
+                    self.error = line
 
     @property
     def active(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def start(self, job_name=None):
-        with self.lock:
-            if self.active:
-                return
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            label = f"_{safe_name(job_name)}" if job_name else ""
-            self.path = OUTPUT_DIR / f"{stamp}{label}.mkv"
-
-            if not FFMPEG_INPUT:
-                apply_camera_controls()
-            if FFMPEG_INPUT:
-                inp = shlex.split(FFMPEG_INPUT)
-                codec = ["-c:v", "libx264", "-preset", "ultrafast"]
-            else:
-                # Wall-clock timestamps on both inputs keep sound and picture
-                # lined up; bigger queues stop drops while ffmpeg starts.
-                if STREAM_URL:
-                    # ustreamer owns the camera; read its MJPEG stream.
-                    # Frames are the camera's own JPEGs, copied untouched.
-                    inp = ["-thread_queue_size", "512",
-                           "-use_wallclock_as_timestamps", "1",
-                           "-f", "mpjpeg", "-reconnect", "1",
-                           "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                           "-i", STREAM_URL]
-                    codec = ["-c:v", "copy"]
-                else:
-                    inp = ["-thread_queue_size", "512",
-                           "-use_wallclock_as_timestamps", "1",
-                           "-f", "v4l2", "-input_format", VIDEO_FORMAT,
-                           "-video_size", VIDEO_SIZE, "-framerate", str(VIDEO_FPS),
-                           "-i", VIDEO_DEVICE]
-                    # MJPEG from the camera is stored as-is: almost no CPU on the Pi.
-                    # For a raw (yuyv422) camera, use hardware H.264 instead.
-                    codec = (["-c:v", "copy"] if VIDEO_FORMAT == "mjpeg"
-                             else ["-c:v", "h264_v4l2m2m", "-b:v", "4M"])
-                if AUDIO_DEVICE:
-                    inp += ["-thread_queue_size", "1024",
-                            "-use_wallclock_as_timestamps", "1",
-                            "-f", "alsa", "-ac", "2", "-i", AUDIO_DEVICE]
-                    codec += ["-c:a", "aac", "-b:a", AUDIO_BITRATE,
-                              "-af", "aresample=async=1"]
-                    codec = ["-map", "0:v", "-map", "1:a"] + codec
-
-            cap = ["-t", str(int(MAX_MINUTES * 60))] if MAX_MINUTES > 0 else []
-            cmd = (["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
-                   + inp + codec + cap + [str(self.path)])
-            log.info("Recording -> %s", self.path)
-            log.debug("ffmpeg: %s", " ".join(cmd))
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
-            self.started_at = time.time()
-
     def stop(self):
-        with self.lock:
-            if not self.active:
-                self.proc = None
-                return
-            log.info("Stopping recording (%.0fs)", time.time() - self.started_at)
+        if self.proc is None:
+            return
+        if self.proc.poll() is None:
             try:
-                self.proc.stdin.write(b"q")   # ffmpeg's clean shutdown
+                self.proc.stdin.write("q")   # ffmpeg's clean shutdown
                 self.proc.stdin.flush()
             except Exception:
                 pass
@@ -163,8 +261,211 @@ class Recorder:
                     self.proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
-            log.info("Saved %s", self.path)
-            self.proc = None
+        elif self.proc.returncode not in (0, 255) and self.error is None:
+            self.error = f"ffmpeg exited with code {self.proc.returncode}"
+
+    def describe(self, session_start):
+        start = self.input_start or self.spawned_at
+        d = {"id": self.label, "kind": self.kind, "file": self.path.name,
+             "start_wall": round(start, 6) if start else None,
+             "start_source": "ffmpeg_input" if self.input_start else "spawn_time",
+             "offset_ms": round((start - session_start) * 1000, 1) if start else None,
+             "saved": self.path.exists() and self.path.stat().st_size > 0}
+        d.update(self.extra)
+        if self.error:
+            d["error"] = self.error
+        return d
+
+
+def video_command(path):
+    if FFMPEG_INPUT:
+        inp = shlex.split(FFMPEG_INPUT)
+        codec = ["-c:v", "libx264", "-preset", "ultrafast"]
+    else:
+        # Wall-clock timestamps on both inputs keep sound and picture
+        # lined up; bigger queues stop drops while ffmpeg starts.
+        if STREAM_URL:
+            # ustreamer owns the camera; read its MJPEG stream.
+            # Frames are the camera's own JPEGs, copied untouched.
+            inp = ["-thread_queue_size", "512",
+                   "-use_wallclock_as_timestamps", "1",
+                   "-f", "mpjpeg", "-reconnect", "1",
+                   "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                   "-i", STREAM_URL]
+            codec = ["-c:v", "copy"]
+        else:
+            inp = ["-thread_queue_size", "512",
+                   "-use_wallclock_as_timestamps", "1",
+                   "-f", "v4l2", "-input_format", VIDEO_FORMAT,
+                   "-video_size", VIDEO_SIZE, "-framerate", str(VIDEO_FPS),
+                   "-i", VIDEO_DEVICE]
+            # MJPEG from the camera is stored as-is: almost no CPU on the Pi.
+            # For a raw (yuyv422) camera, use hardware H.264 instead.
+            codec = (["-c:v", "copy"] if VIDEO_FORMAT == "mjpeg"
+                     else ["-c:v", "h264_v4l2m2m", "-b:v", "4M"])
+        if AUDIO_DEVICE:
+            inp += ["-thread_queue_size", "1024",
+                    "-use_wallclock_as_timestamps", "1",
+                    "-f", "alsa", "-ac", "2", "-i", AUDIO_DEVICE]
+            codec += ["-c:a", "aac", "-b:a", AUDIO_BITRATE,
+                      "-af", "aresample=async=1"]
+            codec = ["-map", "0:v", "-map", "1:a"] + codec
+    return (ffmpeg_base() + inp + codec + time_cap() + [str(path)])
+
+
+def audio_command(src, path):
+    # ALSA input timestamps come from the wall clock, so ffmpeg's reported
+    # input start is the moment the first samples arrived. FLAC is lossless:
+    # nothing above what the interface captures is thrown away.
+    inp = ["-thread_queue_size", "2048", "-f", "alsa",
+           "-ac", str(src.channels), "-ar", str(src.rate), "-i", src.device]
+    return ffmpeg_base() + inp + ["-c:a", "flac"] + time_cap() + [str(path)]
+
+
+def ffmpeg_base():
+    # 'info' prints the input header (with its start time); -nostats keeps the
+    # progress line out of the log.
+    return ["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "info", "-y"]
+
+
+def time_cap():
+    return ["-t", str(int(MAX_MINUTES * 60))] if MAX_MINUTES > 0 else []
+
+
+# ---------------------------------------------------------------- session
+class Session:
+    """One job: a folder holding video, audio, events, G-code and a manifest."""
+
+    def __init__(self, job_name, gcode, audio_sources, record_video=True):
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        label = f"_{safe_name(job_name)}" if job_name else ""
+        self.dir = OUTPUT_DIR / f"{stamp}{label}"
+        self.job_name = job_name
+        self.gcode = gcode
+        self.audio_sources = audio_sources
+        self.record_video = record_video
+        self.captures = []
+        self.events = None
+        self.event_count = 0
+        self.events_lock = threading.Lock()
+        self.started_at = None
+        self.ended_at = None
+
+    def start(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.started_at = time.time()
+        if self.gcode:
+            gdir = self.dir / "gcode"
+            gdir.mkdir(exist_ok=True)
+            fname = Path(str(self.job_name or "job.nc")).name
+            (gdir / fname).write_text(self.gcode)
+        if LOG_EVENTS:
+            self.events = open(self.dir / "events.jsonl", "a", buffering=1)
+
+        if self.record_video:
+            if not FFMPEG_INPUT:
+                apply_camera_controls()
+            path = self.dir / "video.mkv"
+            extra = {"source": STREAM_URL or VIDEO_DEVICE}
+            if AUDIO_DEVICE:
+                extra["audio_device"] = AUDIO_DEVICE
+            self.captures.append(Capture("video", video_command(path), path,
+                                         "video", extra))
+        for src in self.audio_sources:
+            path = self.dir / f"audio-{src.name}.flac"
+            self.captures.append(Capture(
+                f"audio-{src.name}", audio_command(src, path), path, "audio",
+                {"name": src.name, "device": src.device,
+                 "channels": src.channels, "sample_rate": src.rate}))
+        # Start everything as close together as possible.
+        for c in self.captures:
+            c.start()
+        log.info("Recording session -> %s (%s)", self.dir,
+                 ", ".join(c.label for c in self.captures) or "events only")
+        self.write_manifest()
+
+    def log_event(self, name, args):
+        if self.events is None:
+            return
+        rec = {"t": round(time.time(), 6), "event": name,
+               "args": list(args) if len(args) != 1 else args[0]}
+        try:
+            line = json.dumps(rec, default=str, separators=(",", ":"))
+        except (TypeError, ValueError):
+            line = json.dumps({"t": rec["t"], "event": name, "args": repr(args)})
+        with self.events_lock:
+            if self.events:
+                self.events.write(line + "\n")
+                self.event_count += 1
+
+    @property
+    def active(self):
+        return self.started_at is not None and self.ended_at is None
+
+    def stop(self):
+        for c in self.captures:
+            c.stop()
+        self.ended_at = time.time()
+        with self.events_lock:
+            if self.events:
+                self.events.close()
+                self.events = None
+        self.write_manifest()
+        log.info("Saved session %s (%.0fs, %d events)", self.dir.name,
+                 self.ended_at - self.started_at, self.event_count)
+        for c in self.captures:
+            if c.error:
+                log.warning("  %s had a problem: %s", c.label, c.error)
+
+    def write_manifest(self):
+        m = {
+            "schema": SCHEMA_VERSION,
+            "recorder": "gsender-recorder",
+            "host": os.uname().nodename,
+            "job": self.job_name,
+            "gcode_file": f"gcode/{Path(str(self.job_name)).name}" if self.gcode else None,
+            "clock": {"source": "wall", "note": "all times are Unix seconds from the Pi's clock"},
+            "started_at": iso(self.started_at),
+            "start_wall": round(self.started_at, 6),
+            "ended_at": iso(self.ended_at) if self.ended_at else None,
+            "duration_s": round(self.ended_at - self.started_at, 3) if self.ended_at else None,
+            "complete": self.ended_at is not None,
+            "streams": [c.describe(self.started_at) for c in self.captures],
+            "events": {"file": "events.jsonl", "count": self.event_count} if LOG_EVENTS else None,
+        }
+        tmp = self.dir / "manifest.json.tmp"
+        tmp.write_text(json.dumps(m, indent=2))
+        tmp.replace(self.dir / "manifest.json")
+
+
+class Recorder:
+    def __init__(self, audio_sources):
+        self.audio_sources = audio_sources
+        self.session = None
+        self.lock = threading.Lock()
+
+    @property
+    def active(self):
+        return self.session is not None and self.session.active
+
+    def start(self, job_name=None, gcode=None):
+        with self.lock:
+            if self.active:
+                return
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            self.session = Session(job_name, gcode, self.audio_sources)
+            self.session.start()
+
+    def log_event(self, name, args):
+        s = self.session
+        if s is not None and s.active:
+            s.log_event(name, args)
+
+    def stop(self):
+        with self.lock:
+            if not self.active:
+                return
+            self.session.stop()
         cleanup_old()
 
 
@@ -177,9 +478,13 @@ def cleanup_old():
     if KEEP_DAYS <= 0 or not OUTPUT_DIR.exists():
         return
     cutoff = time.time() - KEEP_DAYS * 86400
-    for f in OUTPUT_DIR.glob("*.mkv"):
+    for f in OUTPUT_DIR.iterdir():
         try:
-            if f.stat().st_mtime < cutoff:
+            old = f.stat().st_mtime < cutoff
+            if f.is_dir() and old and (f / "manifest.json").exists():
+                shutil.rmtree(f)
+                log.info("Deleted old session %s", f.name)
+            elif f.is_file() and f.suffix == ".mkv" and old:   # older layout
                 f.unlink()
                 log.info("Deleted old recording %s", f.name)
         except OSError:
@@ -209,15 +514,39 @@ def find_gsender_urls():
     return urls
 
 
+def short(args, limit=200):
+    try:
+        s = json.dumps(args, default=str, separators=(",", ":"))
+    except (TypeError, ValueError):
+        s = repr(args)
+    return s if len(s) <= limit else s[:limit] + f"... ({len(s)} chars)"
+
+
 # ---------------------------------------------------------------- main loop
-def main():
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(message)s")
-    rec = Recorder()
-    state = {"workflow": "idle", "job": None, "port": None, "stop_timer": None}
+def main(audio_sources, debug_events):
+    rec = Recorder(audio_sources)
+    state = {"workflow": "idle", "job": None, "gcode": None, "port": None,
+             "stop_timer": None}
+    seen_events = {}
+
+    if audio_sources:
+        log.info("Audio sources: %s", "; ".join(map(repr, audio_sources)))
+    if debug_events:
+        log.info("Debug: printing every gSender event")
 
     sio = socketio.Client(reconnection=True, reconnection_delay=2,
                           reconnection_delay_max=10, logger=False)
+
+    def note(name, args):
+        """Every event passes through here: into the job's events.jsonl while
+        recording, and into the log when debugging."""
+        if name == "file:load":
+            # The G-code text is saved as its own file; keep events.jsonl small.
+            args = [None] + list(args[1:]) if args else args
+        rec.log_event(name, args)
+        if debug_events:
+            seen_events[name] = seen_events.get(name, 0) + 1
+            log.info("event %s %s", name, short(args))
 
     def cancel_stop():
         t = state["stop_timer"]
@@ -256,49 +585,74 @@ def main():
         state["port"] = None
 
     @sio.on("serialport:list")
-    def on_list(recognized=None, unrecognized=None, network=None, *_):
+    def on_list(*args):
+        note("serialport:list", args)
+        recognized, unrecognized, network = (list(args) + [None] * 3)[:3]
         for p in (recognized or []) + (unrecognized or []) + (network or []):
             if p and p.get("inuse"):
                 attach(p.get("port"))
                 return
 
     @sio.on("serialport:open")
-    def on_open(opts=None, *_):
+    def on_open(*args):
+        note("serialport:open", args)
+        opts = args[0] if args else None
         if isinstance(opts, dict):
             attach(opts.get("port"))
 
     @sio.on("serialport:close")
-    def on_close(*_):
+    def on_close(*args):
+        note("serialport:close", args)
         log.info("Machine disconnected")
         state["port"] = None
 
     @sio.on("file:load")
-    def on_file(gcode=None, size=None, name=None, *_):
+    def on_file(*args):
+        gcode, _size, name = (list(args) + [None] * 3)[:3]
         state["job"] = name
+        state["gcode"] = gcode if isinstance(gcode, str) else None
+        note("file:load", args)
         log.info("File loaded: %s", name)
 
     @sio.on("workflow:state")
-    def on_workflow(new_state=None, *_):
+    def on_workflow(*args):
+        new_state = args[0] if args else None
+        if new_state == "running":
+            # Open the session first so this event is its first line.
+            cancel_stop()
+            rec.start(state["job"], state["gcode"])
+        note("workflow:state", args)
         if new_state == state["workflow"]:
             return
         log.info("Workflow: %s -> %s", state["workflow"], new_state)
         state["workflow"] = new_state
-        if new_state == "running":
-            cancel_stop()
-            rec.start(state["job"])
-        elif new_state == "idle":
+        if new_state == "idle":
             schedule_stop()
         # paused: keep recording
 
     @sio.on("job:start")
-    def on_job_start(*_):
+    def on_job_start(*args):
         cancel_stop()
-        rec.start(state["job"])
+        rec.start(state["job"], state["gcode"])
+        note("job:start", args)
+
+    # Everything else gSender sends (controller status, sender progress,
+    # serial traffic...). Logged as-is, so nothing depends on guessing names.
+    try:
+        @sio.on("*")
+        def on_any(event, *args):
+            note(event, args)
+    except Exception as e:  # very old python-socketio without catch-all
+        log.warning("This python-socketio can't log all events (%s); "
+                    "only job events will be recorded", e)
 
     def shutdown(*_):
         log.info("Shutting down")
         cancel_stop()
         rec.stop()
+        if debug_events and seen_events:
+            log.info("Events seen: %s", ", ".join(
+                f"{k} x{v}" for k, v in sorted(seen_events.items())))
         try:
             sio.disconnect()
         except Exception:
@@ -328,11 +682,41 @@ def main():
         time.sleep(10)
 
 
+def parse_args(argv):
+    p = argparse.ArgumentParser(
+        description="Record webcam, audio sources and gSender events for each CNC job.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Audio source format: NAME=DEVICE[|ch=N][|rate=R]\n"
+               "  e.g. --audio \"piezo=plughw:CARD=CODEC,DEV=0|ch=2\"\n"
+               "Settings not given here come from environment variables "
+               "(/etc/gsender-recorder.env).")
+    p.add_argument("--audio", action="append", default=[], metavar="SOURCE",
+                   help="record an extra audio source to FLAC; repeat for more "
+                        "(adds to AUDIO_SOURCES)")
+    p.add_argument("--no-env-audio", action="store_true",
+                   help="ignore AUDIO_SOURCES and use only --audio")
+    p.add_argument("--list-audio", action="store_true",
+                   help="list audio capture devices and exit")
+    p.add_argument("--debug-events", action="store_true",
+                   help="print every gSender event to the log (same as DEBUG_EVENTS=1)")
+    p.add_argument("--apply-controls", action="store_true", help=argparse.SUPPRESS)
+    return p.parse_args(argv)
+
+
 if __name__ == "__main__":
-    import sys
-    if "--apply-controls" in sys.argv:
+    args = parse_args(sys.argv[1:])
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.apply_controls:
         # Used by the camera-stream service at startup.
-        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
         apply_camera_controls()
         sys.exit(0)
-    main()
+    if args.list_audio:
+        list_audio_devices()
+        sys.exit(0)
+    specs = [] if args.no_env_audio else AUDIO_SOURCES.split(";")
+    try:
+        sources = parse_audio_sources(specs + args.audio)
+    except ValueError as e:
+        sys.exit(f"Audio source problem: {e}")
+    main(sources, args.debug_events or DEBUG_EVENTS)
