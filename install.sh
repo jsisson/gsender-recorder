@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs (or updates) the gSender job recorder and camera stream on the Pi.
+# Installs (or updates) the gSender session recorder and camera stream on the Pi.
 # Run from the folder containing gsender_recorder.py:   bash install.sh
 #
 # Safe to re-run: your settings in /etc/gsender-recorder.env are kept.
@@ -19,7 +19,7 @@ OLD_UNIT=/etc/systemd/system/gsender-recorder.service
 
 echo "Installing packages..."
 sudo apt-get update -qq
-sudo apt-get install -y ffmpeg v4l-utils ustreamer \
+sudo apt-get install -y ffmpeg v4l-utils ustreamer alsa-utils \
   python3-socketio python3-websocket python3-requests
 
 echo "Installing script to /opt/gsender-recorder..."
@@ -42,6 +42,9 @@ CAMERA_CONTROLS=exposure_dynamic_framerate=0,focus_automatic_continuous=0,focus_
 AUDIO_DEVICE=plughw:CARD=C920,DEV=0
 STREAM_PORT=8080
 STREAM_URL=http://127.0.0.1:8080/stream
+AUDIO_SOURCES=
+LOG_EVENTS=1
+DEBUG_EVENTS=0
 EOF
 )"
 
@@ -145,4 +148,5 @@ echo "Done."
 echo "  Live preview:  http://$(hostname).local:${PORT:-8080}/   (or the CNC Camera icon)"
 echo "  Settings:      sudo nano $ENV_FILE"
 echo "  Recorder log:  journalctl -u gsender-recorder -f"
-echo "  Videos:        $(grep '^OUTPUT_DIR=' "$ENV_FILE" | cut -d= -f2)"
+echo "  Sessions:      $(grep '^OUTPUT_DIR=' "$ENV_FILE" | cut -d= -f2)"
+echo "  Audio devices: python3 /opt/gsender-recorder/gsender_recorder.py --list-audio"
