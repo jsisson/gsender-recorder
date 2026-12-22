@@ -10,6 +10,7 @@ runs, records everything needed to review it later, in one folder per job:
   events.jsonl         every gSender event during the job: controller status,
                        lines sent and acknowledged, workflow changes
   gcode/<file>         the G-code that was loaded
+  NOTES.md             your own notes about the job; write in it any time
   manifest.json        what was recorded, and when each stream started
 
   running -> start recording
@@ -332,6 +333,76 @@ def time_cap():
     return ["-t", str(int(MAX_MINUTES * 60))] if MAX_MINUTES > 0 else []
 
 
+# ---------------------------------------------------------------- notes
+NOTES_FILE = "NOTES.md"
+# Setup lines carried over from the previous job's notes, since they rarely
+# change between jobs. The bit, router dial and G-code details change with
+# each operation, so they start fresh.
+CARRY_OVER = ("Material", "Workholding", "Gain")
+
+
+def gcode_summary(gcode):
+    """Comment lines from the G-code header that describe the job, such as
+    MillMage's '; Pocket @ 2500 mm/min, 10000 RPMs' or a tool comment."""
+    if not gcode:
+        return []
+    found = []
+    for line in gcode.splitlines()[:400]:
+        s = line.strip()
+        text = s.lstrip(";").strip() if s.startswith(";") else (
+            s[1:-1].strip() if s.startswith("(") and s.endswith(")") else "")
+        low = text.lower()
+        if text and any(k in low for k in ("rpm", "mm/min", "in/min", "tool", "bit", "stock", "@")):
+            if text not in found:
+                found.append(text)
+        if len(found) >= 8:
+            break
+    return found
+
+
+def previous_setup(current_dir):
+    """Setup values from the most recent other job's NOTES.md."""
+    try:
+        others = sorted((d for d in OUTPUT_DIR.iterdir()
+                         if d.is_dir() and d != current_dir and (d / NOTES_FILE).exists()),
+                        key=lambda d: d.name, reverse=True)
+    except OSError:
+        return {}
+    for d in others[:1]:
+        vals = {}
+        for line in (d / NOTES_FILE).read_text(errors="replace").splitlines():
+            m = re.match(r"^- ([^:]+):\s*(.*)$", line.strip())
+            if m and m.group(1).strip() in CARRY_OVER and m.group(2).strip():
+                vals[m.group(1).strip()] = m.group(2).strip()
+        return vals
+    return {}
+
+
+def write_notes(session):
+    path = session.dir / NOTES_FILE
+    if path.exists():          # never overwrite what you've written
+        return
+    job = session.job_name or "job"
+    stem = Path(str(job)).stem
+    # MillMage file names end in " - Tool N <name> (<part number>)".
+    tool = stem.split(" - ", 1)[1].strip() if " - " in stem else ""
+    prev = previous_setup(session.dir)
+    started = datetime.fromtimestamp(session.started_at).strftime("%Y-%m-%d %H:%M:%S")
+    lines = [f"# Notes: {stem}", "",
+             f"Started {started} (Pi clock).", "",
+             "## Setup", ""]
+    lines += [f"- Bit: {tool}", "- Router dial: "]
+    for key in CARRY_OVER:
+        lines.append(f"- {key}: {prev.get(key, '')}")
+    summary = gcode_summary(session.gcode)
+    if summary:
+        lines += ["", "## From the G-code", ""] + [f"- {s}" for s in summary]
+    lines += ["", "## Observations", "",
+              "Write each one with the time: clock time (14:53:20) or time into the job (2:10).",
+              "", "- ", ""]
+    path.write_text("\n".join(lines))
+
+
 # ---------------------------------------------------------------- session
 class Session:
     """One job: a folder holding video, audio, events, G-code and a manifest."""
@@ -359,6 +430,10 @@ class Session:
             gdir.mkdir(exist_ok=True)
             fname = Path(str(self.job_name or "job.nc")).name
             (gdir / fname).write_text(self.gcode)
+        try:
+            write_notes(self)
+        except OSError as e:
+            log.warning("Could not create %s: %s", NOTES_FILE, e)
         if LOG_EVENTS:
             self.events = open(self.dir / "events.jsonl", "a", buffering=1)
 
@@ -432,6 +507,7 @@ class Session:
             "complete": self.ended_at is not None,
             "streams": [c.describe(self.started_at) for c in self.captures],
             "events": {"file": "events.jsonl", "count": self.event_count} if LOG_EVENTS else None,
+            "notes_file": NOTES_FILE,
         }
         tmp = self.dir / "manifest.json.tmp"
         tmp.write_text(json.dumps(m, indent=2))
