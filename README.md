@@ -206,7 +206,7 @@ While a job runs, the recorder writes every socket.io event gSender sends to `ev
 {"t":1797615435.427006,"event":"sender:status","args":{"sent":1452,"received":1449,"total":5210}}
 ```
 
-That includes the controller's status reports (position, feed, spindle, state), gSender's count of lines sent and acknowledged, serial traffic and workflow changes. Together with the G-code file, this is what lets a review tool work out which line was actually cutting at any moment, and line it up with the video and audio. Events are logged as gSender sends them, without assuming their names, so nothing is lost if a gSender update renames one.
+That includes the controller's status reports (position, feed, spindle, state), gSender's count of lines sent and acknowledged, serial traffic and workflow changes. Together with the G-code file, this is what lets a review tool work out which line was actually cutting at any moment, and line it up with the video and audio. Events are logged as gSender sends them, without assuming their names, so nothing is lost if a gSender update renames one. The one exception: gSender sends every status report twice, as `controller:state` and again as `Grbl:state`, so `Grbl:state` is left out by default (set `SKIP_EVENTS=none` to keep it). `--debug-events` still shows both.
 
 To see which events your gSender sends, and how often, turn on debug logging and watch the log while you jog or run a short job:
 
@@ -289,6 +289,7 @@ sudo systemctl restart cnc-camera gsender-recorder
 | `AUDIO_BITRATE` | `128k` | AAC bitrate for `AUDIO_DEVICE` |
 | `AUDIO_SOURCES` | empty | Extra audio sources, recorded to FLAC; see [Extra audio sources](#extra-audio-sources) |
 | `LOG_EVENTS` | `1` | Write gSender's events to `events.jsonl`; `0` to skip |
+| `SKIP_EVENTS` | `Grbl:state` | Events left out of `events.jsonl`, comma-separated; `none` keeps all |
 | `DEBUG_EVENTS` | `0` | `1` prints every gSender event to the log, all the time |
 | `KEEP_DAYS` | `14` | Delete job folders older than this; `0` keeps everything |
 | `STOP_GRACE_SEC` | `5` | How long gSender must stay idle before stopping |

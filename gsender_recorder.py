@@ -44,6 +44,8 @@ all optional:
   AUDIO_SOURCES     extra audio sources, recorded losslessly to FLAC, one file
                     each, separated by ";"  (see "Audio sources" below)
   LOG_EVENTS        1 = write events.jsonl for each job (default 1)
+  SKIP_EVENTS       gSender events left out of events.jsonl, comma-separated
+                    (default Grbl:state, a duplicate of controller:state)
   DEBUG_EVENTS      1 = also print every gSender event to the log, all the
                     time, to see what gSender sends (default 0)
   FFMPEG_INPUT      advanced: replace the whole video input section (for testing)
@@ -111,6 +113,12 @@ AUDIO_BITRATE = env("AUDIO_BITRATE", "128k")
 AUDIO_SOURCES = env("AUDIO_SOURCES", "")
 LOG_EVENTS = env("LOG_EVENTS", "1") not in ("0", "false", "no")
 DEBUG_EVENTS = env("DEBUG_EVENTS", "0") not in ("0", "false", "no")
+# gSender sends each Grbl status report twice: as controller:state
+# (["Grbl", {status...}]) and again as Grbl:state ({status...}). Keep one.
+# SKIP_EVENTS=none keeps everything.
+_skip = env("SKIP_EVENTS", "Grbl:state")
+SKIP_EVENTS = set() if _skip.strip().lower() == "none" else {
+    s.strip() for s in _skip.split(",") if s.strip()}
 
 SCHEMA_VERSION = 1
 
@@ -619,7 +627,8 @@ def main(audio_sources, debug_events):
         if name == "file:load":
             # The G-code text is saved as its own file; keep events.jsonl small.
             args = [None] + list(args[1:]) if args else args
-        rec.log_event(name, args)
+        if name not in SKIP_EVENTS:
+            rec.log_event(name, args)
         if debug_events:
             seen_events[name] = seen_events.get(name, 0) + 1
             log.info("event %s %s", name, short(args))
