@@ -6,7 +6,8 @@ You get one folder per job, named after the G-code file:
 
 ```
 ~/cnc-videos/2026-12-18_14-02-11_tray-pocket/
-  video.mkv             webcam video (plus the webcam mic, as AAC)
+  video.mkv             webcam video, with the webcam mic's sound merged in
+  audio-webcam.flac     the webcam mic on its own
   audio-piezo.flac      one lossless file per extra audio source
   audio-room.flac
   events.jsonl          every gSender event during the job, one per line
@@ -39,7 +40,8 @@ gSender events ─────────────────┘
 
 While recording, it saves:
 
-- **Video** with `ffmpeg`. The camera's frames are copied untouched; the webcam mic, if set, is encoded as AAC.
+- **Video** with `ffmpeg`. The camera's frames are copied untouched.
+- **The webcam mic**, if set, with its own `ffmpeg` to `audio-webcam.flac`. When the job ends, its track is copied into `video.mkv` in the background, lined up by the measured start times, so the video plays with sound. (Recording the mic in the same `ffmpeg` as the video made it fall behind the camera and drop about a third of the frames.)
 - **Extra audio sources** with one `ffmpeg` each, losslessly to FLAC (see [Extra audio sources](#extra-audio-sources)).
 - **Every gSender event** to `events.jsonl` (see [Controller events](#controller-events)).
 - **The G-code** gSender loaded, and a **manifest** with the measured start time of every stream.
@@ -160,7 +162,7 @@ Expect the spindle and dust collector to dominate. It's good for hearing chatter
 
 ## Extra audio sources
 
-For analysis you'll want better sound than the webcam mic: contact (piezo) mics on the machine through an audio interface, or extra USB mics. The recorder can record any number of ALSA capture devices at once, each to its own lossless FLAC file in the job's folder. FLAC keeps every detail the device captures; AAC, used for the webcam mic, throws away high-frequency detail that matters for things like chatter.
+For analysis you'll want better sound than the webcam mic: contact (piezo) mics on the machine through an audio interface, or extra USB mics. The recorder can record any number of ALSA capture devices at once, each to its own lossless FLAC file in the job's folder. FLAC keeps every detail the device captures, including high-frequency detail that matters for things like chatter.
 
 List the devices the Pi can see:
 
@@ -285,8 +287,8 @@ sudo systemctl restart cnc-camera gsender-recorder
 | `STREAM_URL` | `http://127.0.0.1:8080/stream` | Where the recorder reads video from. Change the port if you change `STREAM_PORT`. Remove the line to have the recorder open the camera directly; the preview then can't run during jobs |
 | `OUTPUT_DIR` | `~/cnc-videos` | Where job folders are saved |
 | `CAMERA_CONTROLS` | `exposure_dynamic_framerate=0,focus_automatic_continuous=0,focus_absolute=0` | Webcam controls, comma-separated, applied in order. List yours with `v4l2-ctl -d /dev/video0 --list-ctrls` |
-| `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Mic recorded into `video.mkv`; empty for none |
-| `AUDIO_BITRATE` | `128k` | AAC bitrate for `AUDIO_DEVICE` |
+| `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Webcam mic, recorded to `audio-webcam.flac`; empty for none |
+| `MERGE_WEBCAM_AUDIO` | `1` | After each job, copy the webcam mic's track into `video.mkv` (background, low priority); `0` to skip |
 | `AUDIO_SOURCES` | empty | Extra audio sources, recorded to FLAC; see [Extra audio sources](#extra-audio-sources) |
 | `LOG_EVENTS` | `1` | Write gSender's events to `events.jsonl`; `0` to skip |
 | `SKIP_EVENTS` | `Grbl:state` | Events left out of `events.jsonl`, comma-separated; `none` keeps all |

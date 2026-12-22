@@ -38,9 +38,14 @@ all optional:
   CAMERA_CONTROLS   v4l2 controls applied before each recording, comma-separated
                     and applied in order, e.g.
                     focus_automatic_continuous=0,focus_absolute=40
-  AUDIO_DEVICE      ALSA device recorded into video.mkv as AAC (the webcam mic),
-                    e.g. plughw:CARD=C920,DEV=0  (empty = none)
-  AUDIO_BITRATE     default 128k (AAC, for AUDIO_DEVICE only)
+  AUDIO_DEVICE      the webcam mic, e.g. plughw:CARD=C920,DEV=0 (empty = none).
+                    Recorded by its own ffmpeg to audio-webcam.flac, then
+                    merged into video.mkv when the job ends. (Recording it in
+                    the same ffmpeg as the video cost about a third of the
+                    frames.)
+  MERGE_WEBCAM_AUDIO 1 = after each job, copy the webcam mic's track into
+                    video.mkv in the background, at low priority (default 1)
+  AUDIO_BITRATE     no longer used
   AUDIO_SOURCES     extra audio sources, recorded losslessly to FLAC, one file
                     each, separated by ";"  (see "Audio sources" below)
   LOG_EVENTS        1 = write events.jsonl for each job (default 1)
@@ -111,6 +116,7 @@ CAMERA_CONTROLS = env("CAMERA_CONTROLS", "")
 AUDIO_DEVICE = env("AUDIO_DEVICE", "")
 AUDIO_BITRATE = env("AUDIO_BITRATE", "128k")
 AUDIO_SOURCES = env("AUDIO_SOURCES", "")
+MERGE_WEBCAM_AUDIO = env("MERGE_WEBCAM_AUDIO", "1") not in ("0", "false", "no")
 LOG_EVENTS = env("LOG_EVENTS", "1") not in ("0", "false", "no")
 DEBUG_EVENTS = env("DEBUG_EVENTS", "0") not in ("0", "false", "no")
 # gSender sends each Grbl status report twice: as controller:state
@@ -312,14 +318,30 @@ def video_command(path):
             # For a raw (yuyv422) camera, use hardware H.264 instead.
             codec = (["-c:v", "copy"] if VIDEO_FORMAT == "mjpeg"
                      else ["-c:v", "h264_v4l2m2m", "-b:v", "4M"])
-        if AUDIO_DEVICE:
-            inp += ["-thread_queue_size", "1024",
-                    "-use_wallclock_as_timestamps", "1",
-                    "-f", "alsa", "-ac", "2", "-i", AUDIO_DEVICE]
-            codec += ["-c:a", "aac", "-b:a", AUDIO_BITRATE,
-                      "-af", "aresample=async=1"]
-            codec = ["-map", "0:v", "-map", "1:a"] + codec
+    # Video only. The webcam mic is a separate capture (see Session.start):
+    # in one process, waiting on audio made ffmpeg fall behind the camera.
     return (ffmpeg_base() + inp + codec + time_cap() + [str(path)])
+
+
+def merge_webcam_audio(video, audio, offset_s):
+    """Put the webcam mic's track into video.mkv after the job, lined up by
+    the measured start times. Video and FLAC are copied, not re-encoded, so
+    this takes seconds. Returns an error message or None."""
+    tmp = video.with_name("video.merging.mkv")
+    # Low CPU and disk priority, so a job that starts meanwhile isn't slowed.
+    low = (["ionice", "-c", "3"] if shutil.which("ionice") else []) + ["nice", "-n", "19"]
+    cmd = (low + ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+            "-i", str(video), "-itsoffset", f"{offset_s:.3f}", "-i", str(audio),
+            "-map", "0:v", "-map", "1:a", "-c", "copy", str(tmp)])
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 or not tmp.exists() or tmp.stat().st_size < video.stat().st_size // 2:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return (r.stderr or "merge failed").strip().splitlines()[-1] if (r.stderr or "").strip() else "merge failed"
+    tmp.replace(video)
+    return None
 
 
 def audio_command(src, path):
@@ -456,10 +478,15 @@ class Session:
                 apply_camera_controls()
             path = self.dir / "video.mkv"
             extra = {"source": STREAM_URL or VIDEO_DEVICE}
-            if AUDIO_DEVICE:
-                extra["audio_device"] = AUDIO_DEVICE
             self.captures.append(Capture("video", video_command(path), path,
                                          "video", extra))
+            if AUDIO_DEVICE:
+                cam = AudioSource("webcam", AUDIO_DEVICE, 2, 48000)
+                apath = self.dir / "audio-webcam.flac"
+                self.captures.append(Capture(
+                    "audio-webcam", audio_command(cam, apath), apath, "audio",
+                    {"name": "webcam", "device": AUDIO_DEVICE, "channels": 2,
+                     "sample_rate": 48000, "merged_into": "video.mkv"}))
         for src in self.audio_sources:
             path = self.dir / f"audio-{src.name}.flac"
             self.captures.append(Capture(
@@ -542,11 +569,34 @@ class Session:
                 self.events.close()
                 self.events = None
         self.write_manifest()
+        if MERGE_WEBCAM_AUDIO:
+            def _merge():
+                self.merge_audio()
+                self.write_manifest()
+            threading.Thread(target=_merge, daemon=False).start()
         log.info("Saved session %s (%.0fs, %d events)", self.dir.name,
                  self.ended_at - self.started_at, self.event_count)
         for c in self.captures:
             if c.error:
                 log.warning("  %s had a problem: %s", c.label, c.error)
+
+    def merge_audio(self):
+        vid = next((c for c in self.captures if c.label == "video"), None)
+        aud = next((c for c in self.captures if c.label == "audio-webcam"), None)
+        if not (vid and aud and vid.path.exists() and aud.path.exists()
+                and aud.path.stat().st_size > 0):
+            return
+        v0 = vid.input_start or vid.spawned_at
+        a0 = aud.input_start or aud.spawned_at
+        t0 = time.time()
+        err = merge_webcam_audio(vid.path, aud.path, a0 - v0)
+        if err:
+            log.warning("Could not merge the webcam mic into the video: %s", err)
+            vid.extra["audio_merge_error"] = err
+        else:
+            vid.extra["audio"] = {"file": aud.path.name, "offset_s": round(a0 - v0, 3)}
+            log.info("Merged the webcam mic into %s/video.mkv (%.0fs)",
+                     self.dir.name, time.time() - t0)
 
     def write_manifest(self):
         m = {
