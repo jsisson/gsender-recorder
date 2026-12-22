@@ -11,6 +11,7 @@ You get one folder per job, named after the G-code file:
   audio-room.flac
   events.jsonl          every gSender event during the job, one per line
   gcode/tray-pocket.nc  the G-code that was loaded
+  NOTES.md              your notes about the job
   manifest.json         what was recorded, and when each stream started
 ```
 
@@ -214,6 +215,41 @@ python3 /opt/gsender-recorder/gsender_recorder.py --debug-events
 ```
 
 or set `DEBUG_EVENTS=1` in the settings file and restart the service. When it stops, it prints a count of every event seen. Set `LOG_EVENTS=0` to skip `events.jsonl`.
+
+## Job notes
+
+Each job folder starts with a `NOTES.md` for you to fill in, during the job or afterwards:
+
+```markdown
+# Notes: Tray 1 Rounded Pocket (rough) - Tool 1 Hardwood 34 Bowl New (W08001)
+
+Started 2026-12-22 14:52:12 (Pi clock).
+
+## Setup
+
+- Bit: Tool 1 Hardwood 34 Bowl New (W08001)
+- Router dial:
+- Material: walnut
+- Workholding: tape and CA
+- Gain: INST 2 at 2 o'clock, MIC/LINE 1 at noon
+
+## From the G-code
+
+- Rounded Pocket Bowl Rough @ 2500 mm/min, 10000 RPMs
+
+## Observations
+
+Write each one with the time: clock time (14:53:20) or time into the job (2:10).
+
+- 2:10 chatter on the long Y passes
+```
+
+- **Bit** comes from the G-code file name when it has MillMage's `... - Tool N <name>` ending.
+- **Material, Workholding and Gain** are copied from the previous job's notes, since they rarely change between operations. **Router dial** starts empty each time, because it usually changes with the bit.
+- **From the G-code** lists the header comments that mention feeds, speeds, tools or stock.
+- The recorder only creates the file. It never changes it afterwards, so edit it whenever you like, even while the job is still recording.
+
+Observations with times become the first tags for reviewing and training later, so jot down anything you see or hear: chatter, a tab vibrating, a fuzzy edge, a part shifting.
 
 ## Lining streams up
 
