@@ -408,7 +408,9 @@ def write_notes(session):
     lines += ["", "## Observations", "",
               "Write each one with the time: clock time (14:53:20) or time into the job (2:10).",
               "", "- ", ""]
-    path.write_text("\n".join(lines))
+    text = "\n".join(lines)
+    path.write_text(text)
+    session.notes_initial = text
 
 
 # ---------------------------------------------------------------- session
@@ -418,8 +420,12 @@ class Session:
     def __init__(self, job_name, gcode, audio_sources, record_video=True):
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         label = f"_{safe_name(job_name)}" if job_name else ""
+        self.stamp = stamp
         self.dir = OUTPUT_DIR / f"{stamp}{label}"
         self.job_name = job_name
+        self.job_name_source = "file:load" if job_name else None
+        self.notes_initial = None
+        self.old_link = None
         self.gcode = gcode
         self.audio_sources = audio_sources
         self.record_video = record_video
@@ -467,6 +473,42 @@ class Session:
                  ", ".join(c.label for c in self.captures) or "events only")
         self.write_manifest()
 
+    def adopt_name(self, name):
+        """Name a session that started without one. This happens when the
+        recorder (re)started after the file was loaded in gSender, so it never
+        saw file:load; gSender's sender:status still carries the file name.
+        Renames the folder (open files keep writing) and refreshes NOTES.md if
+        it hasn't been edited yet."""
+        if self.job_name or not name:
+            return
+        self.job_name = name
+        self.job_name_source = "sender:status"
+        new_dir = OUTPUT_DIR / f"{self.stamp}_{safe_name(name)}"
+        try:
+            if not new_dir.exists():
+                old_dir = self.dir
+                os.rename(old_dir, new_dir)
+                # ffmpeg may still be opening its output under the old name,
+                # so point the old name at the new folder until the job ends.
+                os.symlink(new_dir.name, old_dir)
+                self.old_link = old_dir
+                self.dir = new_dir
+                for c in self.captures:
+                    c.path = new_dir / c.path.name
+        except OSError as e:
+            log.warning("Could not rename session folder: %s", e)
+        notes = self.dir / NOTES_FILE
+        try:
+            if self.notes_initial is not None and notes.read_text() == self.notes_initial:
+                notes.unlink()
+                write_notes(self)
+        except OSError:
+            pass
+        log.info("Session named from gSender: %s (G-code text not available; "
+                 "load the file in gSender after restarting the recorder to "
+                 "capture it)", name)
+        self.write_manifest()
+
     def log_event(self, name, args):
         if self.events is None:
             return
@@ -489,6 +531,12 @@ class Session:
         for c in self.captures:
             c.stop()
         self.ended_at = time.time()
+        if self.old_link is not None:
+            try:
+                if self.old_link.is_symlink():
+                    self.old_link.unlink()
+            except OSError:
+                pass
         with self.events_lock:
             if self.events:
                 self.events.close()
@@ -506,6 +554,7 @@ class Session:
             "recorder": "gsender-recorder",
             "host": os.uname().nodename,
             "job": self.job_name,
+            "job_name_source": self.job_name_source,
             "gcode_file": f"gcode/{Path(str(self.job_name)).name}" if self.gcode else None,
             "clock": {"source": "wall", "note": "all times are Unix seconds from the Pi's clock"},
             "started_at": iso(self.started_at),
@@ -545,6 +594,12 @@ class Recorder:
         if s is not None and s.active:
             s.log_event(name, args)
 
+    def adopt_name(self, name):
+        s = self.session
+        if s is not None and s.active and not s.job_name:
+            with self.lock:
+                s.adopt_name(name)
+
     def stop(self):
         with self.lock:
             if not self.active:
@@ -563,6 +618,8 @@ def cleanup_old():
         return
     cutoff = time.time() - KEEP_DAYS * 86400
     for f in OUTPUT_DIR.iterdir():
+        if f.is_symlink():
+            continue
         try:
             old = f.stat().st_mtime < cutoff
             if f.is_dir() and old and (f / "manifest.json").exists():
@@ -629,6 +686,12 @@ def main(audio_sources, debug_events):
             args = [None] + list(args[1:]) if args else args
         if name not in SKIP_EVENTS:
             rec.log_event(name, args)
+        if name == "sender:status" and args and isinstance(args[0], dict):
+            fname = args[0].get("name")
+            if fname:
+                if not state["job"]:
+                    state["job"] = fname
+                rec.adopt_name(fname)
         if debug_events:
             seen_events[name] = seen_events.get(name, 0) + 1
             log.info("event %s %s", name, short(args))

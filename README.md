@@ -343,6 +343,8 @@ ffmpeg -i input.mkv -c copy output.mp4
 
 **An extra audio source is missing or empty.** Check the log and that stream's `error` in `manifest.json`. "Device or resource busy" means another program has it open, often because the same device is also in `AUDIO_DEVICE`. Test the device on its own with `arecord -D plughw:CARD=CODEC,DEV=0 -c 2 -r 48000 -f S16_LE -d 5 test.wav`. If it refuses the channel count or rate, change `|ch=` or `|rate=` to match.
 
+**A job folder has no `gcode/` folder.** The recorder gets the G-code when you load a file in gSender. If the recorder (re)started after the file was already loaded, for example after `bash install.sh`, it missed that moment. The session still gets the right name from gSender's status messages, but not the G-code text. Load the file again in gSender after restarting the recorder.
+
 **`events.jsonl` is missing or has no status lines.** Run with `--debug-events` and check that events appear while gSender is connected to the machine. If you see none, the recorder isn't attached to the machine (see above).
 
 **"Permission denied" on `/dev/video0` or the mic.** In a service log, restart the services so they pick up the `video` and `audio` groups: `sudo systemctl restart cnc-camera gsender-recorder`. For a command you typed yourself, log out and back in once so your terminal session gets the groups too.
