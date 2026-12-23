@@ -258,7 +258,7 @@ make flash FLASH_DEVICE=2e8a:0003
 sudo systemctl start cnc-accel
 ```
 
-If Klipper says it doesn't know the `spi_bus`, use the software-SPI lines in `~/cnc-accel.cfg` instead (they're there, commented out). "Invalid adxl345 id" means the pins are wrong for your board; the config lists the common ones.
+The config uses software SPI, which works with older firmware such as the v0.12 that Mellow boards ship with. "Invalid adxl345 id" means the pins are wrong for your board; the config lists the common ones.
 
 ### The file
 
