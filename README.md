@@ -1,6 +1,6 @@
 # gSender Session Recorder
 
-Records each CNC job that gSender (1.6.x) runs on a Raspberry Pi: the webcam, any number of extra audio sources (contact mics, audio interfaces, USB mics), and gSender's own controller events, all stamped with the Pi's clock so they can be lined up afterwards. It also gives you a live camera preview you can watch at any time from any browser on your network.
+Records each CNC job that gSender (1.6.x) runs on a Raspberry Pi: the webcam, any number of extra audio sources (contact mics, audio interfaces, USB mics), a USB accelerometer, and gSender's own controller events, all stamped with the Pi's clock so they can be lined up afterwards. It also gives you a live camera preview you can watch at any time from any browser on your network.
 
 You get one folder per job, named after the G-code file:
 
@@ -10,6 +10,7 @@ You get one folder per job, named after the G-code file:
   audio-webcam.flac     the webcam mic on its own
   audio-piezo.flac      one lossless file per extra audio source
   audio-room.flac
+  accel-spindle.csv.gz  accelerometer samples (optional)
   events.jsonl          every gSender event during the job, one per line
   gcode/tray-pocket.nc  the G-code that was loaded
   NOTES.md              your notes about the job
@@ -24,7 +25,8 @@ Two services run on the Pi:
 C920 webcam ──► cnc-camera (ustreamer)  ──► live preview in any browser
                     │
                     └──► gsender-recorder ──► one folder per job
-audio sources ──────────────────┘   (video, FLAC audio, events, G-code)
+audio sources ──────────────────┤   (video, FLAC audio, vibration, events, G-code)
+accelerometer ─► cnc-accel ─────┤
 gSender events ─────────────────┘
 ```
 
@@ -199,6 +201,79 @@ Things to know:
 - A device can be opened by only one recording at a time. Don't list the webcam mic in both `AUDIO_DEVICE` and `AUDIO_SOURCES`.
 - If one source fails to open (unplugged, busy), the others still record. The problem is written to the log and to that stream's `error` in `manifest.json`.
 
+## Accelerometer
+
+A USB accelerometer on the router mount records vibration at 3,200 samples a second, up to 1,600 Hz. That's enough to see the router's rotation (about 160–500 Hz across the dial) and most chatter. It works with the common ADXL345 USB boards sold for 3D printers: Mellow FLY ADXL345 USB, BTT ADXL345 V2.0 and Fysetc's Portable Input Shaper.
+
+Those boards run Klipper firmware, so `install-accel.sh` sets up a small Klipper service, `cnc-accel`, that only reads the sensor. It has no printer and drives no motors. The recorder streams samples from Klipper's API socket into `accel-<name>.csv.gz` for each job.
+
+### Set it up
+
+1. Plug the board into the Pi and check it shows up as a Klipper board:
+
+   ```bash
+   ls -l /dev/serial/by-id/
+   # usb-Klipper_rp2040_MELLOW-if00 -> ../../ttyACM0
+   ```
+
+2. Run the installer from the repo folder:
+
+   ```bash
+   bash install-accel.sh
+   ```
+
+   It installs Klipper in `~/klipper`, writes `~/cnc-accel.cfg` for the board it finds, starts the `cnc-accel` service, adds `ACCEL_SOURCES=spindle=/tmp/klippy_uds|sensor=adxl345` to the recorder's settings and ends with a 3-second test:
+
+   ```
+   spindle: Klipper socket /tmp/klippy_uds, sensor 'adxl345'
+     Klipper v0.13.0-..., state: ready
+     9600 samples, 3200.0 Hz, errors 0, overflows 0
+     x: mean +0.012 g, vibration 41 mm/s^2 RMS
+     y: mean -0.006 g, vibration 38 mm/s^2 RMS
+     z: mean -0.998 g, vibration 52 mm/s^2 RMS
+   ```
+
+   At rest, the axis pointing up or down reads about ±1 g (gravity) and the others read near 0. Run the test again any time with `python3 /opt/gsender-recorder/gsender_recorder.py --test-accel`.
+
+3. Mount the board rigidly on the router mount, near the spindle piezo: screws, or a printed case bolted on. Foam tape or a loose cable tie damps exactly the vibration you want to measure. Clamp the USB cable down so its weight doesn't shake the board.
+
+4. Note the orientation. Either set `axes_map` in `~/cnc-accel.cfg` so the board's axes become the machine's (then `sudo systemctl restart cnc-accel`), or leave it and write the orientation in `NOTES.md`, for example "accel X = machine Y, accel Z = up".
+
+### If Klipper won't talk to the board
+
+The board's firmware has to match the Klipper version on the Pi. If `--test-accel` says Klipper isn't ready and `/tmp/cnc-accel.log` mentions a protocol or version mismatch, rebuild and flash the firmware:
+
+```bash
+sudo apt-get install -y gcc-arm-none-eabi libnewlib-arm-none-eabi
+cd ~/klipper
+make menuconfig
+#   Micro-controller Architecture:  Raspberry Pi RP2040/RP235x
+#   Processor model:                rp2040
+#   Bootloader offset:              No bootloader
+#   Communication interface:        USBSERIAL
+make
+sudo systemctl stop cnc-accel
+# Unplug the board, hold its button, plug it back in, release the button
+make flash FLASH_DEVICE=2e8a:0003
+sudo systemctl start cnc-accel
+```
+
+If Klipper says it doesn't know the `spi_bus`, use the software-SPI lines in `~/cnc-accel.cfg` instead (they're there, commented out). "Invalid adxl345 id" means the pins are wrong for your board; the config lists the common ones.
+
+### The file
+
+```
+t,x,y,z
+1797615435.523192,-36.505,-14.602,9784.747
+1797615435.523504,-31.20,-12.48,9790.1
+```
+
+`t` is Unix seconds on the Pi's clock, the same clock as the video, audio and events. `x`, `y` and `z` are in mm/s² (9806.65 = 1 g), in the board's axes or as `axes_map` sets them. Klipper stamps each sample with the board's own clock. Every 5 seconds the recorder asks Klipper how that clock lines up with the Pi's and converts the samples, so they stay in step with the other streams. `manifest.json` records the measured sample rate, any dropped samples (`errors`, `overflows`) and how much that alignment moved during the job (`clock_drift_ms`). Expect a few MB per minute.
+
+More than one sensor? Add a section such as `[adxl345 table]` to `~/cnc-accel.cfg` and list it as `table=/tmp/klippy_uds|sensor=table` in `ACCEL_SOURCES`, separated from the first by `;`.
+
+**gSender and the board both use `/dev/ttyACM*`.** Klipper holds the accelerometer's port, so in gSender pick the CNC's port by its name, not by number, and make sure gSender isn't set to connect to `ttyACM0` automatically.
+
 ## Controller events
 
 While a job runs, the recorder writes every socket.io event gSender sends to `events.jsonl`, one JSON object per line, each with a wall-clock time `t` (Unix seconds):
@@ -262,7 +337,7 @@ Each stream starts a fraction of a second apart. `manifest.json` records when ea
  "start_source": "ffmpeg_input", "offset_ms": 200.6, "channels": 2, "sample_rate": 48000}
 ```
 
-`offset_ms` is the stream's start relative to the session's `start_wall`. Event times in `events.jsonl` use the same clock. Keep the Pi's clock synced (Raspberry Pi OS does this by default when it's online). A quick tap on the spoilboard at the start of a job shows up in the video and every audio file, which is a handy cross-check.
+`offset_ms` is the stream's start relative to the session's `start_wall`. Event times in `events.jsonl` use the same clock. Keep the Pi's clock synced (Raspberry Pi OS does this by default when it's online). A quick tap on the router mount at the start of a job shows up in the video, every audio file and the accelerometer at the same moment, which is a handy cross-check.
 
 ## Settings
 
@@ -290,6 +365,7 @@ sudo systemctl restart cnc-camera gsender-recorder
 | `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Webcam mic, recorded to `audio-webcam.flac`; empty for none |
 | `MERGE_WEBCAM_AUDIO` | `1` | After each job, copy the webcam mic's track into `video.mkv` (background, low priority); `0` to skip |
 | `AUDIO_SOURCES` | empty | Extra audio sources, recorded to FLAC; see [Extra audio sources](#extra-audio-sources) |
+| `ACCEL_SOURCES` | empty | Accelerometers read through Klipper, e.g. `spindle=/tmp/klippy_uds\|sensor=adxl345`; see [Accelerometer](#accelerometer) |
 | `LOG_EVENTS` | `1` | Write gSender's events to `events.jsonl`; `0` to skip |
 | `SKIP_EVENTS` | `Grbl:state` | Events left out of `events.jsonl`, comma-separated; `none` keeps all |
 | `DEBUG_EVENTS` | `0` | `1` prints every gSender event to the log, all the time |
@@ -347,6 +423,8 @@ ffmpeg -i input.mkv -c copy output.mp4
 
 **A job folder has no `gcode/` folder.** The recorder gets the G-code when you load a file in gSender. If the recorder (re)started after the file was already loaded, for example after `bash install.sh`, it missed that moment. The session still gets the right name from gSender's status messages, but not the G-code text. Load the file again in gSender after restarting the recorder.
 
+**No `accel-*.csv.gz` in a job folder.** Check that stream's `error` in `manifest.json` and run `python3 /opt/gsender-recorder/gsender_recorder.py --test-accel`. "cannot reach Klipper" means the `cnc-accel` service isn't running: `sudo systemctl status cnc-accel` and `tail -n 40 /tmp/cnc-accel.log`. "Unknown sensor" means the `sensor=` name doesn't match a section in `~/cnc-accel.cfg`. See also [If Klipper won't talk to the board](#if-klipper-wont-talk-to-the-board).
+
 **`events.jsonl` is missing or has no status lines.** Run with `--debug-events` and check that events appear while gSender is connected to the machine. If you see none, the recorder isn't attached to the machine (see above).
 
 **"Permission denied" on `/dev/video0` or the mic.** In a service log, restart the services so they pick up the `video` and `audio` groups: `sudo systemctl restart cnc-camera gsender-recorder`. For a command you typed yourself, log out and back in once so your terminal session gets the groups too.
@@ -361,6 +439,14 @@ sudo rm /etc/gsender-recorder.env
 rm -f ~/.local/share/applications/cnc-camera.desktop ~/Desktop/cnc-camera.desktop
 sudo systemctl daemon-reload
 rm -rf ~/gsender-recorder
+```
+
+To remove the accelerometer service too:
+
+```bash
+sudo systemctl disable --now cnc-accel
+sudo rm /etc/systemd/system/cnc-accel.service
+rm -rf ~/klipper ~/klippy-env ~/cnc-accel.cfg
 ```
 
 Your job folders in `~/cnc-videos` are left in place.
