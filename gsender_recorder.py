@@ -7,6 +7,7 @@ runs, records everything needed to review it later, in one folder per job:
 
   video.mkv            the webcam (plus its mic, if AUDIO_DEVICE is set)
   audio-<name>.flac    one lossless file per extra audio source (piezos, mics)
+  accel-<name>.csv.gz  accelerometer samples (time, x, y, z), one file per sensor
   events.jsonl         every gSender event during the job: controller status,
                        lines sent and acknowledged, workflow changes
   gcode/<file>         the G-code that was loaded
@@ -53,6 +54,8 @@ all optional:
                     (default Grbl:state, a duplicate of controller:state)
   DEBUG_EVENTS      1 = also print every gSender event to the log, all the
                     time, to see what gSender sends (default 0)
+  ACCEL_SOURCES     accelerometers read through Klipper, separated by ";"
+                    (see "Accelerometers" below)
   FFMPEG_INPUT      advanced: replace the whole video input section (for testing)
 
 Audio sources
@@ -74,16 +77,39 @@ to AUDIO_SOURCES:
 
 A device can only be opened by one recording at a time, so don't list the
 webcam mic both here and in AUDIO_DEVICE.
+
+Accelerometers
+--------------
+USB accelerometer boards (Mellow FLY, BTT, Fysetc ADXL345 USB) run Klipper
+firmware, so a small Klipper service reads the sensor (install-accel.sh sets
+it up) and this recorder streams samples from Klipper's API socket. Each
+source is NAME=SOCKET, optionally followed by |sensor=S:
+
+  ACCEL_SOURCES="spindle=/tmp/klippy_uds|sensor=adxl345"
+
+  NAME    becomes the file name: accel-spindle.csv.gz
+  SOCKET  Klipper's API socket (klippy.py -a ...); default /tmp/klippy_uds
+  sensor  the sensor's name in Klipper's config: [adxl345] is "adxl345",
+          [adxl345 spindle] is "spindle" (default adxl345)
+
+Or one --accel per source on the command line. Each row of the file is
+  t,x,y,z
+with t in Unix seconds (the same clock as everything else) and x, y, z in
+mm/s^2, in the sensor's axes as set by axes_map in Klipper's config.
+Check the chain with  gsender_recorder.py --test-accel
 """
 
 import argparse
+import gzip
 import json
 import logging
 import os
 import re
 import shlex
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -116,6 +142,7 @@ CAMERA_CONTROLS = env("CAMERA_CONTROLS", "")
 AUDIO_DEVICE = env("AUDIO_DEVICE", "")
 AUDIO_BITRATE = env("AUDIO_BITRATE", "128k")
 AUDIO_SOURCES = env("AUDIO_SOURCES", "")
+ACCEL_SOURCES = env("ACCEL_SOURCES", "")
 MERGE_WEBCAM_AUDIO = env("MERGE_WEBCAM_AUDIO", "1") not in ("0", "false", "no")
 LOG_EVENTS = env("LOG_EVENTS", "1") not in ("0", "false", "no")
 DEBUG_EVENTS = env("DEBUG_EVENTS", "0") not in ("0", "false", "no")
@@ -202,6 +229,281 @@ def list_audio_devices():
         print("No audio capture devices found.")
     else:
         print("\nUse one with --audio \"NAME=DEVICE|ch=2\" or in AUDIO_SOURCES.")
+
+
+# ---------------------------------------------------------------- accelerometers
+KLIPPY_SOCKET = "/tmp/klippy_uds"
+
+
+class AccelSource:
+    def __init__(self, name, socket_path=KLIPPY_SOCKET, sensor="adxl345"):
+        self.name, self.socket, self.sensor = name, socket_path, sensor
+
+    def __repr__(self):
+        return f"{self.name}={self.socket} (sensor {self.sensor})"
+
+
+def parse_accel_sources(specs):
+    """Parse 'name=/tmp/klippy_uds|sensor=adxl345' entries. A bare name
+    ('spindle') uses the default socket."""
+    sources, used = [], set()
+    for i, spec in enumerate([s.strip() for s in specs if s and s.strip()], 1):
+        parts = [p.strip() for p in spec.split("|")]
+        head, opts = parts[0], parts[1:]
+        name, _, sock = head.partition("=")
+        if not re.match(r"^[A-Za-z0-9_-]+$", name):
+            raise ValueError(f"accelerometer name '{name}' may only use letters, "
+                             "digits, - and _")
+        if name in used:
+            raise ValueError(f"accelerometer name '{name}' is used twice")
+        used.add(name)
+        kw = {"socket_path": sock.strip() or KLIPPY_SOCKET}
+        for o in opts:
+            k, _, v = o.partition("=")
+            k = k.strip().lower()
+            if k == "sensor":
+                kw["sensor"] = v.strip()
+            elif k:
+                raise ValueError(f"unknown accelerometer option '{k}' in '{spec}'")
+        sources.append(AccelSource(name, **kw))
+    return sources
+
+
+def raw_to_wall_offset():
+    """Klipper times its clock against CLOCK_MONOTONIC_RAW. Return the offset
+    that turns that clock into wall-clock Unix time, as of now."""
+    a = time.time()
+    r = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+    b = time.time()
+    return (a + b) / 2 - r
+
+
+class KlippyClient:
+    """Klipper's API: JSON messages over a Unix socket, each ended by 0x03."""
+
+    def __init__(self, path, timeout=3.0):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self.sock.setblocking(False)
+        self.buf = b""
+        self.next_id = 1
+
+    def send(self, method, params=None):
+        mid = self.next_id
+        self.next_id += 1
+        msg = {"id": mid, "method": method, "params": params or {}}
+        self.sock.sendall(json.dumps(msg).encode() + b"\x03")
+        return mid
+
+    def read(self, timeout):
+        """Return the messages that arrive within timeout seconds (maybe none)."""
+        r, _, _ = select.select([self.sock], [], [], timeout)
+        if not r:
+            return []
+        data = self.sock.recv(1 << 16)
+        if not data:
+            raise ConnectionError("Klipper closed the connection")
+        self.buf += data
+        *msgs, self.buf = self.buf.split(b"\x03")
+        out = []
+        for m in msgs:
+            try:
+                out.append(json.loads(m))
+            except ValueError:
+                log.debug("Bad message from Klipper: %r", m[:200])
+        return out
+
+    def call(self, method, params=None, timeout=3.0):
+        """Send a request and wait for its answer (other messages are dropped)."""
+        mid = self.send(method, params)
+        end = time.time() + timeout
+        while time.time() < end:
+            for m in self.read(max(0.0, end - time.time())):
+                if m.get("id") == mid:
+                    if "error" in m:
+                        raise RuntimeError(m["error"].get("message", m["error"]))
+                    return m.get("result", {})
+        raise TimeoutError(f"no answer from Klipper to {method}")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class AccelCapture:
+    """Streams one sensor's samples from Klipper into accel-<name>.csv.gz.
+    Klipper stamps samples in 'print time' (the board's clock); every few
+    seconds we ask Klipper where print time stands against the host's
+    monotonic clock and convert each sample to wall-clock time."""
+
+    SYNC_EVERY = 5.0
+
+    def __init__(self, src, path):
+        self.src, self.path = src, path
+        self.label, self.kind = f"accel-{src.name}", "accel"
+        self.extra = {"name": src.name, "socket": src.socket, "sensor": src.sensor,
+                      "columns": ["t", "x", "y", "z"], "units": "mm/s^2",
+                      "time": "Unix seconds, same clock as the other streams"}
+        self.spawned_at = None
+        self.input_start = None
+        self.last_sample = None
+        self.samples = 0
+        self.errors = 0
+        self.overflows = 0
+        self.offsets = []        # (wall time of sync, print->wall offset)
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self.spawned_at = time.time()
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name=self.label)
+        self._thread.start()
+
+    def _sync(self, cl):
+        res = cl.call("objects/query",
+                      {"objects": {"toolhead": ["estimated_print_time"]}})
+        ept = res["status"]["toolhead"]["estimated_print_time"]
+        off = res["eventtime"] - ept + raw_to_wall_offset()
+        self.offsets.append((round(time.time(), 3), off))
+        return off
+
+    def _run(self):
+        try:
+            cl = KlippyClient(self.src.socket)
+        except OSError as e:
+            self.error = f"cannot reach Klipper at {self.src.socket}: {e}"
+            log.warning("%s: %s (is the cnc-accel service running?)",
+                        self.label, self.error)
+            return
+        out = None
+        try:
+            off = self._sync(cl)
+            sub = cl.send("adxl345/dump_adxl345",
+                          {"sensor": self.src.sensor,
+                           "response_template": {"stream": "accel"}})
+            out = gzip.open(self.path, "wt", compresslevel=3, newline="")
+            out.write("t,x,y,z\n")
+            next_sync = time.time() + self.SYNC_EVERY
+            sync_id = None
+            while not self._stop.is_set():
+                for m in cl.read(0.25):
+                    if m.get("id") == sub:
+                        if "error" in m:
+                            raise RuntimeError(m["error"].get("message", m["error"]))
+                        continue
+                    if sync_id is not None and m.get("id") == sync_id:
+                        sync_id = None
+                        r = m.get("result")
+                        if r:
+                            ept = r["status"]["toolhead"]["estimated_print_time"]
+                            off = r["eventtime"] - ept + raw_to_wall_offset()
+                            self.offsets.append((round(time.time(), 3), off))
+                        continue
+                    p = m.get("params")
+                    if m.get("stream") != "accel" or not p:
+                        continue
+                    rows = p.get("data") or []
+                    self.errors = p.get("errors", self.errors)
+                    self.overflows = p.get("overflows", self.overflows)
+                    if rows:
+                        lines = [f"{pt + off:.6f},{x},{y},{z}\n" for pt, x, y, z in rows]
+                        out.write("".join(lines))
+                        if self.input_start is None:
+                            self.input_start = rows[0][0] + off
+                        self.last_sample = rows[-1][0] + off
+                        self.samples += len(rows)
+                if time.time() >= next_sync and sync_id is None:
+                    sync_id = cl.send("objects/query",
+                                      {"objects": {"toolhead": ["estimated_print_time"]}})
+                    next_sync = time.time() + self.SYNC_EVERY
+        except Exception as e:
+            self.error = str(e)
+            log.warning("%s stopped: %s", self.label, e)
+        finally:
+            cl.close()        # closing the socket ends Klipper's measurement
+            if out:
+                out.close()
+
+    @property
+    def active(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        if self.samples == 0 and self.error is None and self._thread:
+            self.error = "no samples arrived from Klipper"
+
+    def describe(self, session_start):
+        start = self.input_start
+        d = {"id": self.label, "kind": self.kind, "file": self.path.name,
+             "start_wall": round(start, 6) if start else None,
+             "start_source": "klipper_clock" if start else None,
+             "offset_ms": round((start - session_start) * 1000, 1) if start else None,
+             "saved": self.samples > 0}
+        d.update(self.extra)
+        d["samples"] = self.samples
+        if start and self.last_sample and self.last_sample > start:
+            d["rate_hz"] = round((self.samples - 1) / (self.last_sample - start), 1)
+        d["errors"] = self.errors
+        d["overflows"] = self.overflows
+        if len(self.offsets) > 1:
+            offs = [o for _, o in self.offsets]
+            d["clock_drift_ms"] = round((max(offs) - min(offs)) * 1000, 3)
+        if self.error:
+            d["error"] = self.error
+        return d
+
+
+def test_accel(sources, seconds=3.0):
+    """Record a few seconds from each sensor and print what arrived."""
+    import tempfile
+    ok = True
+    for src in sources:
+        print(f"{src.name}: Klipper socket {src.socket}, sensor '{src.sensor}'")
+        try:
+            cl = KlippyClient(src.socket)
+            info = cl.call("info")
+            print(f"  Klipper {info.get('software_version', '?')}, "
+                  f"state: {info.get('state', '?')}")
+            if info.get("state") != "ready":
+                print("  " + (info.get("state_message") or "").replace("\n", "\n  "))
+                cl.close()
+                ok = False
+                continue
+            cl.close()
+        except Exception as e:
+            print(f"  cannot reach Klipper: {e}")
+            ok = False
+            continue
+        path = Path(tempfile.mkdtemp()) / "accel.csv.gz"
+        cap = AccelCapture(src, path)
+        cap.start()
+        time.sleep(seconds)
+        cap.stop()
+        d = cap.describe(cap.spawned_at)
+        if cap.error or not cap.samples:
+            print(f"  problem: {cap.error}")
+            ok = False
+            continue
+        cols = list(zip(*[[float(v) for v in ln.split(",")]
+                          for ln in gzip.open(path, "rt").read().splitlines()[1:]]))
+        lag = time.time() - cap.last_sample
+        print(f"  {cap.samples} samples, {d.get('rate_hz')} Hz, "
+              f"errors {cap.errors}, overflows {cap.overflows}")
+        for axis, vals in zip("xyz", cols[1:]):
+            mean = sum(vals) / len(vals)
+            rms = (sum((v - mean) ** 2 for v in vals) / len(vals)) ** 0.5
+            print(f"  {axis}: mean {mean / 9806.65:+.3f} g, vibration {rms:.0f} mm/s^2 RMS")
+        print(f"  last sample {lag * 1000:.0f} ms before now (expect under 500)")
+        print("  At rest, one axis should read about +/-1 g (gravity), the others near 0.")
+    return ok
 
 
 # ---------------------------------------------------------------- ffmpeg capture
@@ -439,7 +741,8 @@ def write_notes(session):
 class Session:
     """One job: a folder holding video, audio, events, G-code and a manifest."""
 
-    def __init__(self, job_name, gcode, audio_sources, record_video=True):
+    def __init__(self, job_name, gcode, audio_sources, record_video=True,
+                 accel_sources=()):
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         label = f"_{safe_name(job_name)}" if job_name else ""
         self.stamp = stamp
@@ -450,6 +753,7 @@ class Session:
         self.old_link = None
         self.gcode = gcode
         self.audio_sources = audio_sources
+        self.accel_sources = list(accel_sources)
         self.record_video = record_video
         self.captures = []
         self.events = None
@@ -493,6 +797,8 @@ class Session:
                 f"audio-{src.name}", audio_command(src, path), path, "audio",
                 {"name": src.name, "device": src.device,
                  "channels": src.channels, "sample_rate": src.rate}))
+        for src in self.accel_sources:
+            self.captures.append(AccelCapture(src, self.dir / f"accel-{src.name}.csv.gz"))
         # Start everything as close together as possible.
         for c in self.captures:
             c.start()
@@ -622,8 +928,9 @@ class Session:
 
 
 class Recorder:
-    def __init__(self, audio_sources):
+    def __init__(self, audio_sources, accel_sources=()):
         self.audio_sources = audio_sources
+        self.accel_sources = list(accel_sources)
         self.session = None
         self.lock = threading.Lock()
 
@@ -636,7 +943,8 @@ class Recorder:
             if self.active:
                 return
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-            self.session = Session(job_name, gcode, self.audio_sources)
+            self.session = Session(job_name, gcode, self.audio_sources,
+                                   accel_sources=self.accel_sources)
             self.session.start()
 
     def log_event(self, name, args):
@@ -714,14 +1022,16 @@ def short(args, limit=200):
 
 
 # ---------------------------------------------------------------- main loop
-def main(audio_sources, debug_events):
-    rec = Recorder(audio_sources)
+def main(audio_sources, debug_events, accel_sources=()):
+    rec = Recorder(audio_sources, accel_sources)
     state = {"workflow": "idle", "job": None, "gcode": None, "port": None,
              "stop_timer": None}
     seen_events = {}
 
     if audio_sources:
         log.info("Audio sources: %s", "; ".join(map(repr, audio_sources)))
+    if accel_sources:
+        log.info("Accelerometers: %s", "; ".join(map(repr, accel_sources)))
     if debug_events:
         log.info("Debug: printing every gSender event")
 
@@ -893,6 +1203,13 @@ def parse_args(argv):
                         "(adds to AUDIO_SOURCES)")
     p.add_argument("--no-env-audio", action="store_true",
                    help="ignore AUDIO_SOURCES and use only --audio")
+    p.add_argument("--accel", action="append", default=[], metavar="SOURCE",
+                   help="record an accelerometer through Klipper; repeat for more "
+                        "(adds to ACCEL_SOURCES), e.g. spindle=/tmp/klippy_uds|sensor=adxl345")
+    p.add_argument("--no-env-accel", action="store_true",
+                   help="ignore ACCEL_SOURCES and use only --accel")
+    p.add_argument("--test-accel", action="store_true",
+                   help="record 3 seconds from each accelerometer, print a summary and exit")
     p.add_argument("--list-audio", action="store_true",
                    help="list audio capture devices and exit")
     p.add_argument("--debug-events", action="store_true",
@@ -917,4 +1234,13 @@ if __name__ == "__main__":
         sources = parse_audio_sources(specs + args.audio)
     except ValueError as e:
         sys.exit(f"Audio source problem: {e}")
-    main(sources, args.debug_events or DEBUG_EVENTS)
+    aspecs = [] if args.no_env_accel else ACCEL_SOURCES.split(";")
+    try:
+        accels = parse_accel_sources(aspecs + args.accel)
+    except ValueError as e:
+        sys.exit(f"Accelerometer problem: {e}")
+    if args.test_accel:
+        if not accels:
+            accels = parse_accel_sources(["accel"])
+        sys.exit(0 if test_accel(accels) else 1)
+    main(sources, args.debug_events or DEBUG_EVENTS, accels)

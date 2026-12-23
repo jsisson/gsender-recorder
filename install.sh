@@ -43,6 +43,7 @@ AUDIO_DEVICE=plughw:CARD=C920,DEV=0
 STREAM_PORT=8080
 STREAM_URL=http://127.0.0.1:8080/stream
 AUDIO_SOURCES=
+ACCEL_SOURCES=
 LOG_EVENTS=1
 MERGE_WEBCAM_AUDIO=1
 DEBUG_EVENTS=0
@@ -151,3 +152,4 @@ echo "  Settings:      sudo nano $ENV_FILE"
 echo "  Recorder log:  journalctl -u gsender-recorder -f"
 echo "  Sessions:      $(grep '^OUTPUT_DIR=' "$ENV_FILE" | cut -d= -f2)"
 echo "  Audio devices: python3 /opt/gsender-recorder/gsender_recorder.py --list-audio"
+echo "  Accelerometer: bash install-accel.sh   (optional, for a USB ADXL345 board)"
