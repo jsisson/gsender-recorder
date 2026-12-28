@@ -144,6 +144,9 @@ AUDIO_BITRATE = env("AUDIO_BITRATE", "128k")
 AUDIO_SOURCES = env("AUDIO_SOURCES", "")
 ACCEL_SOURCES = env("ACCEL_SOURCES", "")
 MERGE_WEBCAM_AUDIO = env("MERGE_WEBCAM_AUDIO", "1") not in ("0", "false", "no")
+COMPRESS_VIDEO = env("COMPRESS_VIDEO", "1") not in ("0", "false", "no")
+KEEP_ORIGINAL_VIDEO = env("KEEP_ORIGINAL_VIDEO", "1") not in ("0", "false", "no")
+VIDEO_CRF = env("VIDEO_CRF", "23")
 LOG_EVENTS = env("LOG_EVENTS", "1") not in ("0", "false", "no")
 DEBUG_EVENTS = env("DEBUG_EVENTS", "0") not in ("0", "false", "no")
 # gSender sends each Grbl status report twice: as controller:state
@@ -665,6 +668,181 @@ def time_cap():
     return ["-t", str(int(MAX_MINUTES * 60))] if MAX_MINUTES > 0 else []
 
 
+# ---------------------------------------------------------------- compression
+def originals_dir():
+    """Where original videos go once compressed: beside OUTPUT_DIR, so that
+    copying a job folder doesn't copy them."""
+    return OUTPUT_DIR.with_name(OUTPUT_DIR.name + "-originals")
+
+
+def compress_command(src, dst):
+    low = (["ionice", "-c", "3"] if shutil.which("ionice") else []) + ["nice", "-n", "19"]
+    return low + [
+        "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-i", str(src), "-map", "0:v:0", "-map", "0:a?",
+        "-vf", "setpts=PTS-STARTPTS,scale=in_range=full:out_range=tv,format=yuv420p",
+        # Keep each frame's own time: frames don't arrive evenly.
+        "-fps_mode", "passthrough", "-enc_time_base", "1/1000",
+        "-video_track_timescale", "1000",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", VIDEO_CRF,
+        # A keyframe every second keeps seeking quick in the replay.
+        "-force_key_frames", "expr:gte(t,n_forced)",
+        "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+        "-movflags", "+faststart", "-f", "mp4", str(dst)]
+
+
+def frame_count(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                        "-count_packets", "-show_entries", "stream=nb_read_packets",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip().strip(","))
+    except ValueError:
+        return None
+
+
+def read_manifest(folder):
+    try:
+        return json.loads((folder / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def video_stream(manifest):
+    return next((s for s in (manifest or {}).get("streams", [])
+                 if s.get("id") == "video"), None)
+
+
+def save_manifest(folder, manifest):
+    tmp = folder / "manifest.json.tmp"
+    tmp.write_text(json.dumps(manifest, indent=2))
+    tmp.replace(folder / "manifest.json")
+
+
+class Compressor:
+    """Turns finished jobs' video.mkv (the camera's JPEGs) into video.mp4
+    (H.264), one at a time. A job waiting to be converted says so in its
+    manifest, so the work survives a restart. ffmpeg is suspended while a job
+    records."""
+
+    def __init__(self):
+        self.queue = []
+        self.wake = threading.Condition()
+        self.paused = False
+        self.stopping = False
+        self.proc = None
+        self.thread = None
+
+    def start(self):
+        try:
+            waiting = sorted(d for d in OUTPUT_DIR.iterdir()
+                             if d.is_dir() and not d.is_symlink()
+                             and (video_stream(read_manifest(d)) or {}).get("compress") == "pending")
+        except OSError:
+            waiting = []
+        for d in waiting:
+            self.add(d)
+        self.thread = threading.Thread(target=self._run, daemon=True, name="compress")
+        self.thread.start()
+
+    def add(self, folder):
+        with self.wake:
+            if folder not in self.queue:
+                self.queue.append(folder)
+            self.wake.notify_all()
+
+    def _signal(self, sig):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.send_signal(sig)
+
+    def pause(self):
+        with self.wake:
+            self.paused = True
+            self._signal(signal.SIGSTOP)
+
+    def resume(self):
+        with self.wake:
+            self.paused = False
+            self._signal(signal.SIGCONT)
+            self.wake.notify_all()
+
+    def stop(self):
+        """Give up on the current conversion; its job stays pending."""
+        with self.wake:
+            self.stopping = True
+            self._signal(signal.SIGKILL)
+            self.wake.notify_all()
+        if self.thread:
+            self.thread.join(timeout=5)
+
+    def _run(self):
+        while True:
+            with self.wake:
+                while not self.stopping and (self.paused or not self.queue):
+                    self.wake.wait()
+                if self.stopping:
+                    return
+                folder = self.queue.pop(0)
+            try:
+                self.compress(folder)
+            except Exception as e:  # one bad job must not stop the rest
+                log.warning("Could not compress %s: %s", folder.name, e)
+
+    def compress(self, folder):
+        src, part, dst = folder / "video.mkv", folder / "video.mp4.part", folder / "video.mp4"
+        if (video_stream(read_manifest(folder)) or {}).get("compress") != "pending":
+            return
+        if not src.exists():
+            return
+        log.info("Compressing %s", folder.name)
+        began = time.time()
+        with self.wake:
+            if self.stopping:
+                return
+            self.proc = subprocess.Popen(compress_command(src, part), stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.PIPE, text=True, errors="replace")
+            if self.paused:  # a job started just now
+                self._signal(signal.SIGSTOP)
+        _, err = self.proc.communicate()
+        code, self.proc = self.proc.returncode, None
+        # A service restart signals ffmpeg too: the job stays pending.
+        if self.stopping or code < 0 or code == 255:
+            part.unlink(missing_ok=True)
+            return
+        frames = frame_count(src)
+        ok = code == 0 and frames is not None and frame_count(part) == frames
+        manifest = read_manifest(folder)
+        stream = video_stream(manifest)
+        if stream is None:
+            part.unlink(missing_ok=True)
+            return
+        if not ok:
+            part.unlink(missing_ok=True)
+            stream["compress"] = "failed"
+            stream["compress_error"] = ((err or "").strip().splitlines() or
+                                        ["the frame counts differ"])[-1]
+            save_manifest(folder, manifest)
+            log.warning("Could not compress %s, keeping video.mkv: %s",
+                        folder.name, stream["compress_error"])
+            return
+        before, after = src.stat().st_size, part.stat().st_size
+        part.replace(dst)
+        stream.pop("compress", None)
+        stream.update({"file": dst.name, "codec": "h264",
+                       "original_bytes": before, "bytes": after})
+        for other in manifest["streams"]:
+            if other.get("merged_into") == src.name:
+                other["merged_into"] = dst.name
+        save_manifest(folder, manifest)
+        if KEEP_ORIGINAL_VIDEO:
+            originals_dir().mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(originals_dir() / f"{folder.name}.mkv"))
+        else:
+            src.unlink()
+        log.info("Compressed %s in %.0fs: %.0f MB to %.0f MB. Ready to copy.",
+                 folder.name, time.time() - began, before / 1e6, after / 1e6)
+
+
 # ---------------------------------------------------------------- notes
 NOTES_FILE = "NOTES.md"
 # Setup lines carried over from the previous job's notes, since they rarely
@@ -742,7 +920,8 @@ class Session:
     """One job: a folder holding video, audio, events, G-code and a manifest."""
 
     def __init__(self, job_name, gcode, audio_sources, record_video=True,
-                 accel_sources=()):
+                 accel_sources=(), compressor=None):
+        self.compressor = compressor
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         label = f"_{safe_name(job_name)}" if job_name else ""
         self.stamp = stamp
@@ -874,12 +1053,20 @@ class Session:
             if self.events:
                 self.events.close()
                 self.events = None
+        vid = next((c for c in self.captures if c.label == "video"), None)
+        compress = bool(self.compressor and vid and vid.path.exists()
+                        and vid.path.stat().st_size > 0)
+        if compress:
+            vid.extra["compress"] = "pending"
         self.write_manifest()
-        if MERGE_WEBCAM_AUDIO:
-            def _merge():
+
+        def _finish():
+            if MERGE_WEBCAM_AUDIO:
                 self.merge_audio()
                 self.write_manifest()
-            threading.Thread(target=_merge, daemon=False).start()
+            if compress:  # after the merge, which rewrites video.mkv
+                self.compressor.add(self.dir)
+        threading.Thread(target=_finish, daemon=False).start()
         log.info("Saved session %s (%.0fs, %d events)", self.dir.name,
                  self.ended_at - self.started_at, self.event_count)
         for c in self.captures:
@@ -933,6 +1120,7 @@ class Recorder:
         self.accel_sources = list(accel_sources)
         self.session = None
         self.lock = threading.Lock()
+        self.compressor = Compressor() if COMPRESS_VIDEO else None
 
     @property
     def active(self):
@@ -943,8 +1131,11 @@ class Recorder:
             if self.active:
                 return
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            if self.compressor:  # the job being recorded comes first
+                self.compressor.pause()
             self.session = Session(job_name, gcode, self.audio_sources,
-                                   accel_sources=self.accel_sources)
+                                   accel_sources=self.accel_sources,
+                                   compressor=self.compressor)
             self.session.start()
 
     def log_event(self, name, args):
@@ -963,6 +1154,8 @@ class Recorder:
             if not self.active:
                 return
             self.session.stop()
+            if self.compressor:
+                self.compressor.resume()
         cleanup_old()
 
 
@@ -986,6 +1179,19 @@ def cleanup_old():
             elif f.is_file() and f.suffix == ".mkv" and old:   # older layout
                 f.unlink()
                 log.info("Deleted old recording %s", f.name)
+        except OSError:
+            pass
+    cleanup_originals(cutoff)
+
+
+def cleanup_originals(cutoff):
+    if not originals_dir().exists():
+        return
+    for f in originals_dir().glob("*.mkv"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                log.info("Deleted old original video %s", f.name)
         except OSError:
             pass
 
@@ -1158,6 +1364,8 @@ def main(audio_sources, debug_events, accel_sources=()):
         log.info("Shutting down")
         cancel_stop()
         rec.stop()
+        if rec.compressor:
+            rec.compressor.stop()
         if debug_events and seen_events:
             log.info("Events seen: %s", ", ".join(
                 f"{k} x{v}" for k, v in sorted(seen_events.items())))
@@ -1171,6 +1379,8 @@ def main(audio_sources, debug_events, accel_sources=()):
     signal.signal(signal.SIGINT, shutdown)
 
     cleanup_old()
+    if rec.compressor:
+        rec.compressor.start()
     while True:
         if not sio.connected:
             for url in find_gsender_urls():
