@@ -6,7 +6,7 @@ You get one folder per job, named after the G-code file:
 
 ```
 ~/cnc-videos/2026-12-18_14-02-11_tray-pocket/
-  video.mkv             webcam video, with the webcam mic's sound merged in
+  video.mp4             webcam video, with the webcam mic's sound merged in
   audio-webcam.flac     the webcam mic on its own
   audio-piezo.flac      one lossless file per extra audio source
   audio-room.flac
@@ -43,7 +43,7 @@ gSender events ─────────────────┘
 While recording, it saves:
 
 - **Video** with `ffmpeg`. The camera's frames are copied untouched.
-- **The webcam mic**, if set, with its own `ffmpeg` to `audio-webcam.flac`. When the job ends, its track is copied into `video.mkv` in the background, lined up by the measured start times, so the video plays with sound. (Recording the mic in the same `ffmpeg` as the video made it fall behind the camera and drop about a third of the frames.)
+- **The webcam mic**, if set, with its own `ffmpeg` to `audio-webcam.flac`. When the job ends, its track is copied into `video.mkv` in the background, lined up by the measured start times, so the video plays with sound; it is then [compressed](#smaller-video) to `video.mp4`. (Recording the mic in the same `ffmpeg` as the video made it fall behind the camera and drop about a third of the frames.)
 - **Extra audio sources** with one `ffmpeg` each, losslessly to FLAC (see [Extra audio sources](#extra-audio-sources)).
 - **Every gSender event** to `events.jsonl` (see [Controller events](#controller-events)).
 - **The G-code** gSender loaded, and a **manifest** with the measured start time of every stream.
@@ -102,6 +102,15 @@ The installer:
 - adds a **CNC Camera** launcher to the Pi menu (Sound & Video) and the desktop
 
 **Re-running the installer is safe.** Your existing settings, including your focus value, are kept. If you're upgrading from the earlier version, where settings lived inside the service file, they're moved into `/etc/gsender-recorder.env` automatically. Only settings that didn't exist before are added.
+
+## Smaller video
+
+The camera's frames are recorded untouched, which is cheap while cutting but large. After a job ends the recorder converts `video.mkv` to `video.mp4` (H.264), keeping each frame's time, and names the new file in `manifest.json`. On a Pi 5 a 2-minute job takes about a minute and a half, and the video shrinks to a few percent of its size.
+
+- **Wait before copying a job.** While it is being converted the manifest's video stream says `"compress": "pending"`. The log says `Ready to copy` when it's done: `journalctl -u gsender-recorder -f`.
+- A new job pauses the conversion, which carries on when the job ends, or after a restart.
+- The original is only moved (or deleted) once the new file has the same number of frames. Originals are kept beside the job folders, in `cnc-videos-originals`, for `KEEP_DAYS`.
+- `cncmon` needs to be new enough to read a job without converting it again.
 
 ## Live preview
 
@@ -364,6 +373,9 @@ sudo systemctl restart cnc-camera gsender-recorder
 | `CAMERA_CONTROLS` | `exposure_dynamic_framerate=0,focus_automatic_continuous=0,focus_absolute=0` | Webcam controls, comma-separated, applied in order. List yours with `v4l2-ctl -d /dev/video0 --list-ctrls` |
 | `AUDIO_DEVICE` | `plughw:CARD=C920,DEV=0` | Webcam mic, recorded to `audio-webcam.flac`; empty for none |
 | `MERGE_WEBCAM_AUDIO` | `1` | After each job, copy the webcam mic's track into `video.mkv` (background, low priority); `0` to skip |
+| `COMPRESS_VIDEO` | `1` | After each job, turn `video.mkv` into a much smaller `video.mp4`; see [Smaller video](#smaller-video); `0` to skip |
+| `KEEP_ORIGINAL_VIDEO` | `1` | Move the original to `<OUTPUT_DIR>-originals` once compressed; `0` deletes it |
+| `VIDEO_CRF` | `23` | H.264 quality: lower is better and larger |
 | `AUDIO_SOURCES` | empty | Extra audio sources, recorded to FLAC; see [Extra audio sources](#extra-audio-sources) |
 | `ACCEL_SOURCES` | empty | Accelerometers read through Klipper, e.g. `spindle=/tmp/klippy_uds\|sensor=adxl345`; see [Accelerometer](#accelerometer) |
 | `LOG_EVENTS` | `1` | Write gSender's events to `events.jsonl`; `0` to skip |
